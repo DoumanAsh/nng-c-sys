@@ -9,5 +9,5 @@ fn should_verify_version() {
         )
     };
     let version = version.to_str().expect("utf-8");
-    assert_eq!(version, "1.12.4");
+    assert_eq!(version, "2.1.0");
 }
