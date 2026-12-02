@@ -29,51 +29,59 @@ fn generate_lib() {
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-pub const NNG_OPT_SOCKNAME: &[u8] = b\"socket-name\0\";
-pub const NNG_OPT_RAW: &[u8] = b\"raw\0\";
-pub const NNG_OPT_PROTO: &[u8] = b\"protocol\0\";
-pub const NNG_OPT_PROTONAME: &[u8] = b\"protocol-name\0\";
-pub const NNG_OPT_PEER: &[u8] = b\"peer\0\";
-pub const NNG_OPT_PEERNAME: &[u8] = b\"peer-name\0\";
-pub const NNG_OPT_RECVBUF: &[u8] = b\"recv-buffer\0\";
-pub const NNG_OPT_SENDBUF: &[u8] = b\"send-buffer\0\";
-pub const NNG_OPT_RECVFD: &[u8] = b\"recv-fd\0\";
-pub const NNG_OPT_SENDFD: &[u8] = b\"send-fd\0\";
-pub const NNG_OPT_RECVTIMEO: &[u8] = b\"recv-timeout\0\";
-pub const NNG_OPT_SENDTIMEO: &[u8] = b\"send-timeout\0\";
-pub const NNG_OPT_LOCADDR: &[u8] = b\"local-address\0\";
-pub const NNG_OPT_REMADDR: &[u8] = b\"remote-address\0\";
-pub const NNG_OPT_URL: &[u8] = b\"url\0\";
-pub const NNG_OPT_MAXTTL: &[u8] = b\"ttl-max\0\";
-pub const NNG_OPT_RECVMAXSZ: &[u8] = b\"recv-size-max\0\";
-pub const NNG_OPT_RECONNMINT: &[u8] = b\"reconnect-time-min\0\";
-pub const NNG_OPT_RECONNMAXT: &[u8] = b\"reconnect-time-max\0\";
-pub const NNG_OPT_PEER_GID: &[u8] = b\"ipc:peer-gid\0\";
-pub const NNG_OPT_PEER_PID: &[u8] = b\"ipc:peer-pid\0\";
-pub const NNG_OPT_PEER_UID: &[u8] = b\"ipc:peer-uid\0\";
-pub const NNG_OPT_PEER_ZONEID: &[u8] = b\"ipc:peer-zoneid\0\";
+pub const NNG_OPT_RECVBUF: &[u8] = b\"recv-buffer\\0\";
+pub const NNG_OPT_SENDBUF: &[u8] = b\"send-buffer\\0\";
+pub const NNG_OPT_RECVTIMEO: &[u8] = b\"recv-timeout\\0\";
+pub const NNG_OPT_SENDTIMEO: &[u8] = b\"send-timeout\\0\";
+pub const NNG_OPT_MAXTTL: &[u8] = b\"ttl-max\\0\";
+pub const NNG_OPT_RECVMAXSZ: &[u8] = b\"recv-size-max\\0\";
+pub const NNG_OPT_RECONNMINT: &[u8] = b\"reconnect-time-min\\0\";
+pub const NNG_OPT_RECONNMAXT: &[u8] = b\"reconnect-time-max\\0\";
 
-pub const NNG_OPT_SUB_SUBSCRIBE: &[u8] = b\"sub:subscribe\0\";
-pub const NNG_OPT_SUB_UNSUBSCRIBE: &[u8] = b\"sub:unsubscribe\0\";
-pub const NNG_OPT_SUB_PREFNEW: &[u8] = b\"sub:prefnew\0\";
+pub const NNG_OPT_TLS_VERIFIED: &[u8] = b\"tls-verified\\0\";
+pub const NNG_OPT_TLS_PEER_CN: &[u8] = b\"tls-peer-cn\\0\";
 
-pub const NNG_OPT_PAIR1_POLY: &[u8] = b\"pair1:polyamorous\0\";
+pub const NNG_OPT_TCP_NODELAY: &[u8] = b\"tcp-nodelay\\0\";
+pub const NNG_OPT_TCP_KEEPALIVE: &[u8] = b\"tcp-keepalive\\0\";
+pub const NNG_OPT_BOUND_PORT: &[u8] = b\"bound-port\\0\";
 
-pub const NNG_OPT_REQ_RESENDTIME: &[u8] = b\"req:resend-time\0\";
-pub const NNG_OPT_REQ_RESENDTICK: &[u8] = b\"req:resend-tick\0\";
+pub const NNG_OPT_UDP_COPY_MAX: &[u8] = b\"udp:copy-max\\0\";
+pub const NNG_OPT_UDP_CONN_RETRY: &[u8] = b\"udp:conn-retry\\0\";
+pub const NNG_OPT_UDP_CONN_EXPIRE: &[u8] = b\"udp:conn-expire\\0\";
+pub const NNG_OPT_UDP_MAX_PEERS: &[u8] = b\"udp:max-peers\\0\";
+pub const NNG_OPT_DTLS_CONN_RATE: &[u8] = b\"dtls:conn-rate\\0\";
 
-pub const NNG_OPT_SURVEYOR_SURVEYTIME: &[u8] = b\"surveyor:survey-time\0\";
+pub const NNG_OPT_IPC_PERMISSIONS: &[u8] = b\"ipc:permissions\\0\";
+pub const NNG_OPT_IPC_OWNER: &[u8] = b\"ipc:owner\\0\";
+pub const NNG_OPT_IPC_GROUP: &[u8] = b\"ipc:group\\0\";
+pub const NNG_OPT_PEER_UID: &[u8] = b\"ipc:peer-uid\\0\";
+pub const NNG_OPT_PEER_GID: &[u8] = b\"ipc:peer-gid\\0\";
+pub const NNG_OPT_PEER_PID: &[u8] = b\"ipc:peer-pid\\0\";
+pub const NNG_OPT_PEER_ZONEID: &[u8] = b\"ipc:peer-zoneid\\0\";
 
-pub const NNG_OPT_TLS_AUTH_MODE: &[u8] = b\"tls-authmode\0\";
-pub const NNG_OPT_TLS_CA_FILE: &[u8] = b\"tls-ca-file\0\";
-pub const NNG_OPT_TLS_CERT_KEY_FILE: &[u8] = b\"tls-cert-key-file\0\";
-pub const NNG_OPT_TLS_CONFIG: &[u8] = b\"tls-config\0\";
-pub const NNG_OPT_TLS_SERVER_NAME: &[u8] = b\"tls-server-name\0\";
-pub const NNG_OPT_TLS_VERIFIED: &[u8] = b\"tls-verified\0\";
-pub const NNG_OPT_TLS_PEER_CN: &[u8] = b\"tls-peer-cn\0\";
-pub const NNG_OPT_TLS_PEER_ALT_NAMES: &[u8] = b\"tls-peer-alt-names\0\";
+pub const NNG_OPT_WS_HEADER: &[u8] = b\"ws:header:\\0\";
+pub const NNG_OPT_WS_HEADER_NEXT: &[u8] = b\"ws:hdr-next\\0\";
+pub const NNG_OPT_WS_HEADER_RESET: &[u8] = b\"ws:hdr-reset\\0\";
+pub const NNG_OPT_WS_HEADER_KEY: &[u8] = b\"ws:hdr-key\\0\";
+pub const NNG_OPT_WS_HEADER_VALUE: &[u8] = b\"ws:hdr-val\\0\";
+pub const NNG_OPT_WS_REQUEST_URI: &[u8] = b\"ws:request-uri\\0\";
+pub const NNG_OPT_WS_TREE: &[u8] = b\"ws:tree\\0\";
+pub const NNG_OPT_WS_SENDMAXFRAME: &[u8] = b\"ws:txframe-max\\0\";
+pub const NNG_OPT_WS_RECVMAXFRAME: &[u8] = b\"ws:rxframe-max\\0\";
+pub const NNG_OPT_WS_PROTOCOL: &[u8] = b\"ws:protocol\\0\";
+pub const NNG_OPT_WS_FOLLOW_REDIRECTS: &[u8] = b\"ws:follow-redirects\\0\";
+pub const NNG_OPT_WS_SEND_TEXT: &[u8] = b\"ws:send-text\\0\";
+pub const NNG_OPT_WS_RECV_TEXT: &[u8] = b\"ws:recv-text\\0\";
 
-pub const NNG_FLAG_ALLOC: core::ffi::c_int = 1;
+pub const NNG_OPT_SOCKET_FD: &[u8] = b\"socket:fd\\0\";
+pub const NNG_OPT_LISTEN_FD: &[u8] = b\"listen-fd\\0\";
+
+pub const NNG_OPT_PAIR1_POLY: &[u8] = b\"pair1:polyamorous\\0\";
+pub const NNG_OPT_SUB_PREFNEW: &[u8] = b\"sub:prefnew\\0\";
+pub const NNG_OPT_REQ_RESENDTIME: &[u8] = b\"req:resend-time\\0\";
+pub const NNG_OPT_REQ_RESENDTICK: &[u8] = b\"req:resend-tick\\0\";
+pub const NNG_OPT_SURVEYOR_SURVEYTIME: &[u8] = b\"surveyor:survey-time\\0\";
+
 pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
 ";
 
@@ -83,30 +91,8 @@ pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
     let paths = [
         //main header
         "nng.h",
-        //protocols
-        "protocol/bus0/bus.h",
-        "protocol/pair0/pair.h",
-        "protocol/pair1/pair.h",
-        "protocol/pipeline0/pull.h",
-        "protocol/pipeline0/push.h",
-        "protocol/pubsub0/pub.h",
-        "protocol/pubsub0/sub.h",
-        "protocol/reqrep0/rep.h",
-        "protocol/reqrep0/req.h",
-        "protocol/survey0/respond.h",
-        "protocol/survey0/survey.h",
-        //transports
-        "transport/inproc/inproc.h",
-        "transport/ipc/ipc.h",
-        "transport/tcp/tcp.h",
-        "transport/tls/tls.h",
-        "transport/ws/websocket.h",
-        "supplemental/http/http.h",
-        "supplemental/tls/tls.h",
-        //Utils
-        "supplemental/util/platform.h",
-        //Experimental features
-        //"nng/transport/zerotier/zerotier.h",
+        //HTTP API (separate header in NNG 2.x)
+        "http.h",
     ];
 
     for path in paths {
@@ -195,6 +181,10 @@ fn build_mbedtls(nng: &mut cmake::Config, is_ninja: bool) {
 
     let dest = config.build();
 
+    // Point nng's `find_package(MbedTLS)` at our vendored build.
+    // `MbedTLS_DIR` is honored in config mode, which nng prefers; the
+    // module-mode `MBEDTLS_ROOT_DIR` hint is kept as a fallback.
+    nng.define("MbedTLS_DIR", dest.join("lib/cmake/MbedTLS").display().to_string());
     nng.define("MBEDTLS_ROOT_DIR", &dest);
 
     println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib").display());
@@ -203,9 +193,47 @@ fn build_mbedtls(nng: &mut cmake::Config, is_ninja: bool) {
     println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib64").display());
 }
 
+/// Configures nng's OpenSSL TLS engine against the system OpenSSL that
+/// `pkg-config` discovers, and emits the link directives Rust needs.
+#[cfg(all(feature = "tls", feature = "tls-openssl"))]
+fn build_openssl(nng: &mut cmake::Config) {
+    let lib = pkg_config::probe_library("openssl").unwrap_or_else(|e| {
+        panic!(
+            "Unable to locate OpenSSL via pkg-config (`tls-openssl` requires \
+             OpenSSL 3.5 or newer): {}",
+            e
+        );
+    });
+
+    // Point CMake's `find_package(OpenSSL 3.5 REQUIRED)` at the same
+    // installation that pkg-config found, in case it is not in a default path.
+    if let Some(include) = lib.include_paths.first() {
+        nng.define("OPENSSL_INCLUDE_DIR", include.display().to_string());
+        // Derive the installation prefix from e.g. `<prefix>/include`.
+        if include.ends_with("include") {
+            if let Some(root) = include.parent() {
+                nng.define("OPENSSL_ROOT_DIR", root.display().to_string());
+            }
+        }
+    }
+
+    for path in &lib.link_paths {
+        println!("cargo:rustc-link-search=native={}", path.display());
+    }
+    for libname in &lib.libs {
+        // pkg-config reports either plain names (`-lssl`) or explicit
+        // archive paths (`:libssl.a`).
+        let prefix = if libname.starts_with(':') { "static" } else { "dylib" };
+        println!("cargo:rustc-link-lib={prefix}={libname}");
+    }
+}
+
+#[cfg(all(feature = "tls", not(feature = "tls-openssl")))]
+fn build_openssl(_nng: &mut cmake::Config) {}
+
 fn build() {
     let abs_include =
-        std::fs::canonicalize(INCLUDE_PATH).expect("To get absolute path to brotlie include");
+        std::fs::canonicalize(INCLUDE_PATH).expect("To get absolute path to include");
     let is_ninja = Command::new("ninja")
         .arg("--version")
         .status()
@@ -230,12 +258,16 @@ fn build() {
         config.generator("Ninja");
     }
 
+    // Only a static nng is linked into this crate.
+    config.define("BUILD_SHARED_LIBS", "OFF");
     config.define("NNG_TESTS", "OFF");
-    config.define("NNG_ENABLE_COMPAT", "OFF");
-    //File descriptor is experimental transport so don't use it
-    //idk why it is ON by default
+    // Since nng 2.x the compatibility (nanomsg legacy) API has been removed.
+    // File descriptor transports are experimental, so don't use them.
     config.define("NNG_TRANSPORT_FDC", "OFF");
     config.define("NNG_ENABLE_COVERAGE", "OFF");
+    // Do not build the nng command line tools.
+    config.define("NNG_TOOLS", "OFF");
+    config.define("NNG_ENABLE_NNGCAT", "OFF");
 
     #[cfg(not(feature = "stats"))]
     config.define("NNG_ENABLE_STATS", "OFF");
@@ -267,24 +299,38 @@ fn build() {
     }
     #[cfg(feature = "tls")]
     {
-        let lib_prefix = if cfg!(feature = "tls-no-vendored") {
-            #[cfg(all(unix, feature = "tls-pkg-config"))] {
-                let result = pkg_config::probe_library("mbedtls").unwrap();
-                for link_path in result.link_paths {
-                    println!("cargo:rustc-link-search=native={}", link_path.display());
-                }
-            }
-            "dylib"
+        // Select the TLS backend nng should use. `tls-openssl` picks the
+        // OpenSSL 3.5+ engine; everything else uses mbed TLS.
+        let engine = if cfg!(feature = "tls-openssl") {
+            "openssl"
         } else {
-            build_mbedtls(&mut config, is_ninja);
-            "static"
+            "mbed"
         };
+        config.define("NNG_TLS_ENGINE", engine);
 
-        #[cfg(windows)]
-        println!("cargo:rustc-link-lib=dylib=Bcrypt");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedcrypto");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedtls");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedx509");
+        match engine {
+            "openssl" => build_openssl(&mut config),
+            _ => {
+                let lib_prefix = if cfg!(feature = "tls-no-vendored") {
+                    #[cfg(all(unix, feature = "tls-pkg-config"))] {
+                        let result = pkg_config::probe_library("mbedtls").unwrap();
+                        for link_path in result.link_paths {
+                            println!("cargo:rustc-link-search=native={}", link_path.display());
+                        }
+                    }
+                    "dylib"
+                } else {
+                    build_mbedtls(&mut config, is_ninja);
+                    "static"
+                };
+
+                #[cfg(windows)]
+                println!("cargo:rustc-link-lib=dylib=Bcrypt");
+                println!("cargo:rustc-link-lib={lib_prefix}=mbedcrypto");
+                println!("cargo:rustc-link-lib={lib_prefix}=mbedtls");
+                println!("cargo:rustc-link-lib={lib_prefix}=mbedx509");
+            },
+        }
 
         config.define("NNG_TRANSPORT_TLS", "ON");
         config.define("NNG_ENABLE_TLS", "ON");
