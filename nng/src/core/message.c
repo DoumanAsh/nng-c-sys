@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -10,7 +10,9 @@
 
 #include <string.h>
 
-#include "core/nng_impl.h"
+#include "defs.h"
+#include "message.h"
+#include "platform.h"
 
 // Message API.
 
@@ -29,6 +31,7 @@ struct nng_msg {
 	nni_chunk      m_body;
 	uint32_t       m_pipe; // set on receive
 	nni_atomic_int m_refcnt;
+	nng_sockaddr   m_addr; // set on receive, transport use
 };
 
 #if 0
@@ -95,6 +98,7 @@ static int
 nni_chunk_grow(nni_chunk *ch, size_t newsz, size_t headwanted)
 {
 	uint8_t *newbuf;
+	size_t   allocsz;
 
 	// We assume that if the pointer is a valid pointer, and inside
 	// the backing store, then the entire data length fits.  In this
@@ -108,6 +112,9 @@ nni_chunk_grow(nni_chunk *ch, size_t newsz, size_t headwanted)
 	// No shrinking (violets)
 	if (newsz < ch->ch_len) {
 		newsz = ch->ch_len;
+	}
+	if (headwanted > (SIZE_MAX - newsz)) {
+		return (NNG_ENOMEM);
 	}
 
 	if ((ch->ch_ptr >= ch->ch_buf) && (ch->ch_ptr != NULL) &&
@@ -128,7 +135,11 @@ nni_chunk_grow(nni_chunk *ch, size_t newsz, size_t headwanted)
 			newsz = ch->ch_cap - headroom;
 		}
 
-		if ((newbuf = nni_zalloc(newsz + headwanted)) == NULL) {
+		if (headwanted > (SIZE_MAX - newsz)) {
+			return (NNG_ENOMEM);
+		}
+		allocsz = newsz + headwanted;
+		if ((newbuf = nni_zalloc(allocsz)) == NULL) {
 			return (NNG_ENOMEM);
 		}
 		// Copy all the data, but not header or trailer.
@@ -138,19 +149,20 @@ nni_chunk_grow(nni_chunk *ch, size_t newsz, size_t headwanted)
 		nni_free(ch->ch_buf, ch->ch_cap);
 		ch->ch_buf = newbuf;
 		ch->ch_ptr = newbuf + headwanted;
-		ch->ch_cap = newsz + headwanted;
+		ch->ch_cap = allocsz;
 		return (0);
 	}
 
 	// We either don't have a data pointer yet, or it doesn't reference
 	// the backing store.  In this case, we just check against the
 	// allocated capacity and grow, or don't grow.
-	if ((newsz + headwanted) >= ch->ch_cap) {
-		if ((newbuf = nni_zalloc(newsz + headwanted)) == NULL) {
+	allocsz = newsz + headwanted;
+	if (allocsz >= ch->ch_cap) {
+		if ((newbuf = nni_zalloc(allocsz)) == NULL) {
 			return (NNG_ENOMEM);
 		}
 		nni_free(ch->ch_buf, ch->ch_cap);
-		ch->ch_cap = newsz + headwanted;
+		ch->ch_cap = allocsz;
 		ch->ch_buf = newbuf;
 	}
 
@@ -232,6 +244,9 @@ nni_chunk_append(nni_chunk *ch, const void *data, size_t len)
 	if (len == 0) {
 		return (0);
 	}
+	if (len > (SIZE_MAX - ch->ch_len)) {
+		return (NNG_ENOMEM);
+	}
 	if ((rv = nni_chunk_grow(ch, len + ch->ch_len, 0)) != 0) {
 		return (rv);
 	}
@@ -260,12 +275,17 @@ nni_chunk_room(nni_chunk *ch)
 static int
 nni_chunk_insert(nni_chunk *ch, const void *data, size_t len)
 {
-	int  rv;
-	bool grow = false;
+	int    rv;
+	bool   grow = false;
+	size_t needed;
 
 	if (ch->ch_ptr == NULL) {
 		ch->ch_ptr = ch->ch_buf;
 	}
+	if (len > (SIZE_MAX - ch->ch_len)) {
+		return (NNG_ENOMEM);
+	}
+	needed = ch->ch_len + len;
 
 	if ((ch->ch_ptr >= ch->ch_buf) &&
 	    (ch->ch_ptr < (ch->ch_buf + ch->ch_cap))) {
@@ -273,16 +293,16 @@ nni_chunk_insert(nni_chunk *ch, const void *data, size_t len)
 		if (len <= (size_t) (ch->ch_ptr - ch->ch_buf)) {
 			// There is already enough room at the beginning.
 			ch->ch_ptr -= len;
-		} else if ((ch->ch_len + len + sizeof(uint64_t)) <=
-		    ch->ch_cap) {
+		} else if ((needed <= (SIZE_MAX - sizeof(uint64_t))) &&
+		    ((needed + sizeof(uint64_t)) <= ch->ch_cap)) {
 			// We have some room.  Split it between the head and
-			// tail. This is an attempt to reduce the likelhood of
+			// tail. This is an attempt to reduce the likelihood of
 			// repeated shifts.  We round it up to preserve
-			// alignment along pointers.  Note that this
+			// alignment along pointers.
 			//
 			// We've ensured we have an extra
 			// pad for alignment in the check above.
-			size_t shift = ((ch->ch_cap - (ch->ch_len + len)) / 2);
+			size_t shift = ((ch->ch_cap - needed) / 2);
 			shift        = (shift + (sizeof(uint64_t) - 1)) &
 			    ~(sizeof(uint64_t) - 1);
 			memmove(ch->ch_buf + shift, ch->ch_ptr, ch->ch_len);
@@ -396,11 +416,6 @@ nni_msg_alloc(nni_msg **mp, size_t sz)
 	nni_msg *m;
 	int      rv;
 
-	// Avoid overflows, and reserve the upper four bits
-	// for use by SP stream transports.
-	if ((uint64_t)sz > 0x0fffffffffffffffull) {
-		return (NNG_EMSGSIZE);
-	}
 	if ((m = NNI_ALLOC_STRUCT(m)) == NULL) {
 		return (NNG_ENOMEM);
 	}
@@ -600,6 +615,7 @@ nni_msg_header_trim_u32(nni_msg *m)
 {
 	uint32_t val;
 	uint8_t *dst;
+	NNI_ASSERT(m->m_header_len >= sizeof(val));
 	dst = (void *) m->m_header_buf;
 	NNI_GET32(dst, val);
 	m->m_header_len -= sizeof(val);
@@ -660,4 +676,16 @@ uint32_t
 nni_msg_get_pipe(const nni_msg *m)
 {
 	return (m->m_pipe);
+}
+
+const nng_sockaddr *
+nni_msg_address(const nni_msg *msg)
+{
+	return (&msg->m_addr);
+}
+
+void
+nni_msg_set_address(nng_msg *msg, const nng_sockaddr *addr)
+{
+	msg->m_addr = *addr;
 }

@@ -1,5 +1,5 @@
 //
-// Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -45,7 +45,7 @@ sdescAuthUsers(PSID sid, PACL *aclp)
 }
 
 void
-test_ipc_security_descriptor(void)
+test_winpipe_security_descriptor(void)
 {
 	nng_stream_listener *l;
 	char                 address[64];
@@ -61,7 +61,7 @@ test_ipc_security_descriptor(void)
 	PACCESS_ALLOWED_ACE  allowed;
 	nng_aio             *aio;
 
-	nuts_scratch_addr("ipc", sizeof(address), address);
+	nuts_scratch_addr("winpipe", sizeof(address), address);
 
 	NUTS_PASS(nng_stream_listener_alloc(&l, address));
 	size = sizeof(users);
@@ -72,21 +72,21 @@ test_ipc_security_descriptor(void)
 	NUTS_ASSERT(acl != NULL);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 
-	NUTS_PASS(nng_stream_listener_set_ptr(
-	    l, NNG_OPT_IPC_SECURITY_DESCRIPTOR, sd));
+	NUTS_PASS(nng_stream_listener_set_security_descriptor(l, sd));
 	NUTS_PASS(nng_stream_listener_listen(l));
 	nng_stream_listener_accept(l, aio);
 
-	(void) snprintf(pipe, sizeof(pipe), "\\\\.\\pipe\\%s", address+strlen("ipc://"));
+	(void) snprintf(pipe, sizeof(pipe), "\\\\.\\pipe\\%s",
+	    address + strlen("winpipe://"));
 	HANDLE ph = CreateFileA(pipe, READ_CONTROL, 0, NULL, OPEN_EXISTING,
 	    FILE_FLAG_OVERLAPPED, NULL);
 
 	nng_aio_wait(aio);
 	NUTS_PASS(nng_aio_result(aio));
-	HANDLE pd = (HANDLE) nng_aio_get_output(aio, 0);
+	nng_stream *pd = nng_aio_get_output(aio, 0);
 
 	NUTS_ASSERT(ph != INVALID_HANDLE_VALUE);
-	NUTS_ASSERT(pd != INVALID_HANDLE_VALUE);
+	NUTS_ASSERT(pd != NULL);
 
 	NUTS_ASSERT(
 	    GetSecurityInfo(ph, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
@@ -99,7 +99,7 @@ test_ipc_security_descriptor(void)
 	NUTS_ASSERT(IsValidSid(psid));
 	NUTS_ASSERT(EqualSid(psid, &users) == TRUE);
 
-	CloseHandle(pd);
+	nng_stream_free(pd);
 	CloseHandle(ph);
 	free(sd);
 	LocalFree(acl);
@@ -109,7 +109,7 @@ test_ipc_security_descriptor(void)
 }
 
 void
-test_ipc_security_descriptor_busy(void)
+test_winpipe_security_descriptor_busy(void)
 {
 	// This test ensures that the descriptor can only be set before
 	// the listener is started.
@@ -120,7 +120,7 @@ test_ipc_security_descriptor_busy(void)
 	DWORD                size;
 	PACL                 acl = NULL;
 
-	nuts_scratch_addr("ipc", sizeof(address), address);
+	nuts_scratch_addr("winpipe", sizeof(address), address);
 
 	NUTS_PASS(nng_stream_listener_alloc(&l, address));
 	size = sizeof(users);
@@ -132,9 +132,8 @@ test_ipc_security_descriptor_busy(void)
 
 	NUTS_PASS(nng_stream_listener_listen(l));
 
-	NUTS_FAIL(nng_stream_listener_set_ptr(
-	              l, NNG_OPT_IPC_SECURITY_DESCRIPTOR, sd),
-	    NNG_EBUSY);
+	NUTS_FAIL(
+	    nng_stream_listener_set_security_descriptor(l, sd), NNG_EBUSY);
 
 	free(sd);
 	nng_stream_listener_close(l);
@@ -142,49 +141,27 @@ test_ipc_security_descriptor_busy(void)
 }
 
 void
-test_ipc_security_descriptor_bogus(void)
+test_winpipe_security_descriptor_bogus(void)
 {
 	nng_stream_listener *l;
 	char                 address[64];
 
-	nuts_scratch_addr("ipc", sizeof(address), address);
+	nuts_scratch_addr("winpipe", sizeof(address), address);
 
 	NUTS_PASS(nng_stream_listener_alloc(&l, address));
 
-	NUTS_FAIL(nng_stream_listener_set_ptr(
-	              l, NNG_OPT_IPC_SECURITY_DESCRIPTOR, NULL),
-	    NNG_EINVAL);
+	NUTS_FAIL(
+	    nng_stream_listener_set_security_descriptor(l, NULL), NNG_EINVAL);
 
 	nng_stream_listener_close(l);
 	nng_stream_listener_free(l);
 }
 
-void
-test_ipc_security_descriptor_dialer(void)
-{
-	nng_stream_dialer   *d;
-	char                 address[64];
-	SECURITY_DESCRIPTOR *sdesc;
-
-	nuts_scratch_addr("ipc", sizeof(address), address);
-	NUTS_PASS(nng_stream_dialer_alloc(&d, address));
-
-	sdesc = calloc(SECURITY_DESCRIPTOR_MIN_LENGTH, 1);
-	NUTS_ASSERT(sdesc != NULL);
-	InitializeSecurityDescriptor(sdesc, SECURITY_DESCRIPTOR_REVISION);
-	NUTS_FAIL(nng_stream_dialer_set_ptr(
-	              d, NNG_OPT_IPC_SECURITY_DESCRIPTOR, sdesc),
-	    NNG_ENOTSUP);
-	free(sdesc);
-	nng_stream_dialer_free(d);
-}
-
 NUTS_TESTS = {
-	{ "ipc security descriptor", test_ipc_security_descriptor },
-	{ "ipc security descriptor busy", test_ipc_security_descriptor_busy },
-	{ "ipc security descriptor bogus",
-	    test_ipc_security_descriptor_bogus },
-	{ "ipc security descriptor dialer",
-	    test_ipc_security_descriptor_dialer },
+	{ "winpipe security descriptor", test_winpipe_security_descriptor },
+	{ "winpipe security descriptor busy",
+	    test_winpipe_security_descriptor_busy },
+	{ "winpipe security descriptor bogus",
+	    test_winpipe_security_descriptor_bogus },
 	{ NULL, NULL },
 };

@@ -1,5 +1,5 @@
 //
-// Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2017 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -8,7 +8,7 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <nuts.h>
+#include "../../../testing/nuts.h"
 
 #define SECOND 1000
 
@@ -20,21 +20,19 @@
 static void
 test_poly_identity(void)
 {
-	nng_socket s;
-	int        p;
-	char *     n;
+	nng_socket  s;
+	uint16_t    p;
+	const char *n;
 
 	NUTS_PASS(nng_pair1_open_poly(&s));
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PROTO, &p));
+	NUTS_PASS(nng_socket_proto_id(s, &p));
 	NUTS_TRUE(p == NUTS_PROTO(1u, 1u)); // 32
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PEER, &p));
+	NUTS_PASS(nng_socket_peer_id(s, &p));
 	NUTS_TRUE(p == NUTS_PROTO(1u, 1u)); // 33
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PROTONAME, &n));
+	NUTS_PASS(nng_socket_proto_name(s, &n));
 	NUTS_MATCH(n, "pair1");
-	nng_strfree(n);
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PEERNAME, &n));
+	NUTS_PASS(nng_socket_peer_name(s, &n));
 	NUTS_MATCH(n, "pair1");
-	nng_strfree(n);
 	NUTS_CLOSE(s);
 }
 
@@ -43,7 +41,7 @@ test_poly_best_effort(void)
 {
 	nng_socket s1;
 	nng_socket c1;
-	nng_msg *  msg;
+	nng_msg   *msg;
 
 	NUTS_PASS(nng_pair1_open_poly(&s1));
 	NUTS_PASS(nng_pair1_open(&c1));
@@ -70,7 +68,7 @@ test_poly_cooked(void)
 	nng_socket s1;
 	nng_socket c1;
 	nng_socket c2;
-	nng_msg *  msg;
+	nng_msg   *msg;
 	bool       v;
 	nng_pipe   p1;
 	nng_pipe   p2;
@@ -136,6 +134,8 @@ test_poly_cooked(void)
 	NUTS_PASS(nng_sendmsg(s1, msg, 0));
 	NUTS_FAIL(nng_recvmsg(c2, &msg, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(s1, "tx_drop", NNG_UNIT_MESSAGES, 1);
+
 	NUTS_CLOSE(s1);
 	NUTS_CLOSE(c2);
 }
@@ -146,7 +146,7 @@ test_poly_default(void)
 	nng_socket s1;
 	nng_socket c1;
 	nng_socket c2;
-	nng_msg *  msg;
+	nng_msg   *msg;
 
 	NUTS_PASS(nng_pair1_open_poly(&s1));
 	NUTS_PASS(nng_pair1_open(&c1));
@@ -211,7 +211,7 @@ test_poly_recv_no_header(void)
 {
 	nng_socket s;
 	nng_socket c;
-	nng_msg *  m;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_pair1_open_poly(&s));
 	NUTS_PASS(nng_pair1_open(&c));
@@ -225,6 +225,8 @@ test_poly_recv_no_header(void)
 	NUTS_PASS(nng_sendmsg(c, m, 0));
 	NUTS_FAIL(nng_recvmsg(s, &m, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(s, "rx_malformed", NNG_UNIT_MESSAGES, 1);
+
 	NUTS_CLOSE(c);
 	NUTS_CLOSE(s);
 }
@@ -234,7 +236,7 @@ test_poly_recv_garbage(void)
 {
 	nng_socket s;
 	nng_socket c;
-	nng_msg *  m;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_pair1_open_poly(&s));
 	NUTS_PASS(nng_pair1_open(&c));
@@ -250,6 +252,8 @@ test_poly_recv_garbage(void)
 	NUTS_PASS(nng_sendmsg(c, m, 0));
 	NUTS_FAIL(nng_recvmsg(s, &m, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(s, "rx_malformed", NNG_UNIT_MESSAGES, 1);
+
 	NUTS_CLOSE(c);
 	NUTS_CLOSE(s);
 }
@@ -259,7 +263,7 @@ test_poly_ttl(void)
 {
 	nng_socket s1;
 	nng_socket c1;
-	nng_msg *  msg;
+	nng_msg   *msg;
 	uint32_t   val;
 	int        ttl;
 
@@ -271,8 +275,6 @@ test_poly_ttl(void)
 	// cannot set insane TTLs
 	NUTS_FAIL(nng_socket_set_int(s1, NNG_OPT_MAXTTL, 0), NNG_EINVAL);
 	NUTS_FAIL(nng_socket_set_int(s1, NNG_OPT_MAXTTL, 1000), NNG_EINVAL);
-	ttl = 8;
-	NUTS_FAIL(nng_socket_set(s1, NNG_OPT_MAXTTL, &ttl, 1), NNG_EINVAL);
 	NUTS_FAIL(nng_socket_set_bool(s1, NNG_OPT_MAXTTL, true), NNG_EBADTYPE);
 
 	NUTS_MARRY(s1, c1);
@@ -320,6 +322,9 @@ test_poly_ttl(void)
 	NUTS_PASS(nng_sendmsg(c1, msg, 0));
 	NUTS_FAIL(nng_recvmsg(s1, &msg, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(s1, "ttl_drop", NNG_UNIT_MESSAGES, 2);
+	NUTS_STAT(s1, "rx_malformed", NNG_UNIT_MESSAGES, 0);
+
 	NUTS_CLOSE(s1);
 	NUTS_CLOSE(c1);
 }
@@ -327,10 +332,10 @@ test_poly_ttl(void)
 void
 test_poly_validate_peer(void)
 {
-	nng_socket s1, s2;
-	nng_stat * stats;
-	nng_stat * reject;
-	char *     addr;
+	nng_socket      s1, s2;
+	nng_stat       *stats;
+	const nng_stat *reject;
+	char           *addr;
 
 	NUTS_ADDR(addr, "inproc");
 

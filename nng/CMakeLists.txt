@@ -55,11 +55,13 @@ set(NNG_MINOR_VERSION ${CMAKE_MATCH_1})
 string(REGEX MATCH "NNG_PATCH_VERSION ([0-9]*)" _ ${nng_ver_h})
 set(NNG_PATCH_VERSION ${CMAKE_MATCH_1})
 string(REGEX MATCH "NNG_RELEASE_SUFFIX \"([a-z0-9]*)\"" _ ${nng_ver_h})
-if (NOT ("${CMAKE_MATCH_1}" STREQUAL ""))
-    set(NNG_PRERELEASE "-${CMAKE_MATCH_1}")
+set(NNG_DEV_VERSION ${CMAKE_MATCH_1})
+if (NNG_DEV_VERSION)
+    message(STATUS "This is a prerelease.")
+    set(NNG_PRERELEASE "-${NNG_DEV_VERSION}")
 endif ()
 
-set(NNG_ABI_SOVERSION 1)
+set(NNG_ABI_SOVERSION ${NNG_MAJOR_VERSION})
 set(NNG_ABI_VERSION "${NNG_MAJOR_VERSION}.${NNG_MINOR_VERSION}.${NNG_PATCH_VERSION}${NNG_PRERELEASE}")
 set(NNG_PACKAGE_VERSION "${NNG_ABI_VERSION}")
 message(STATUS "Configuring for NNG version ${NNG_ABI_VERSION}")
@@ -96,10 +98,6 @@ target_compile_definitions(nng_private INTERFACE NNG_PRIVATE)
 if (NNG_ELIDE_DEPRECATED)
     target_compile_definitions(nng PRIVATE NNG_ELIDE_DEPRECATED)
 endif()
-if (NNG_ENABLE_COMPAT)
-    target_compile_definitions(nng PRIVATE NNG_ENABLE_COMPAT)
-endif()
-
 
 # We can use rlimit to configure the stack size for systems
 # that have too small defaults.  This is not used for Windows,
@@ -117,8 +115,10 @@ endif ()
 
 nng_defines_if(NNG_ENABLE_STATS NNG_ENABLE_STATS)
 
-# IPv6 enable
-nng_defines_if(NNG_ENABLE_IPV6 NNG_ENABLE_IPV6)
+# IPv6 must also respect the option in tests, as some systems lack support.
+if (NNG_ENABLE_IPV6)
+    nng_defines(NNG_ENABLE_IPV6)
+endif ()
 
 set(NNG_RESOLV_CONCURRENCY 4 CACHE STRING "Resolver (DNS) concurrency.")
 mark_as_advanced(NNG_RESOLV_CONCURRENCY)
@@ -166,6 +166,59 @@ if (NNG_MAX_POLLER_THREADS)
     add_definitions(-DNNG_MAX_POLLER_THREADS=${NNG_MAX_POLLER_THREADS})
 endif()
 
+# UDP transport tuning
+set(NNG_UDP_TXQUEUE_LEN 0 CACHE STRING "UDP TX queue length, 0 for default (32)")
+mark_as_advanced(NNG_UDP_TXQUEUE_LEN)
+if (NNG_UDP_TXQUEUE_LEN)
+    add_definitions(-DNNG_UDP_TXQUEUE_LEN=${NNG_UDP_TXQUEUE_LEN})
+endif()
+
+set(NNG_UDP_RXQUEUE_LEN 0 CACHE STRING "UDP RX queue length, 0 for default (16)")
+mark_as_advanced(NNG_UDP_RXQUEUE_LEN)
+if (NNG_UDP_RXQUEUE_LEN)
+    add_definitions(-DNNG_UDP_RXQUEUE_LEN=${NNG_UDP_RXQUEUE_LEN})
+endif()
+
+set(NNG_UDP_RECVMAX 0 CACHE STRING "UDP max receive size in bytes, 0 for default (65000)")
+mark_as_advanced(NNG_UDP_RECVMAX)
+if (NNG_UDP_RECVMAX)
+    add_definitions(-DNNG_UDP_RECVMAX=${NNG_UDP_RECVMAX})
+endif()
+
+set(NNG_UDP_COPYMAX 0 CACHE STRING "UDP copy-vs-loan threshold in bytes, 0 for default (1024)")
+mark_as_advanced(NNG_UDP_COPYMAX)
+if (NNG_UDP_COPYMAX)
+    add_definitions(-DNNG_UDP_COPYMAX=${NNG_UDP_COPYMAX})
+endif()
+
+set(NNG_UDP_REFRESH 0 CACHE STRING "UDP connection refresh interval in nanoseconds, 0 for default (5s)")
+mark_as_advanced(NNG_UDP_REFRESH)
+if (NNG_UDP_REFRESH)
+    add_definitions(-DNNG_UDP_REFRESH=${NNG_UDP_REFRESH})
+endif()
+
+set(NNG_UDP_CONNRETRY 0 CACHE STRING "UDP connection retry interval in nanoseconds, 0 for default (200ms)")
+mark_as_advanced(NNG_UDP_CONNRETRY)
+if (NNG_UDP_CONNRETRY)
+    add_definitions(-DNNG_UDP_CONNRETRY=${NNG_UDP_CONNRETRY})
+endif()
+
+set(NNG_RECVMAXSZ_DEFAULT 1073741824 CACHE STRING "Default max receive size in bytes")
+mark_as_advanced(NNG_RECVMAXSZ_DEFAULT)
+if (NNG_RECVMAXSZ_DEFAULT LESS 0)
+    message(FATAL_ERROR "NNG_RECVMAXSZ_DEFAULT cannot be negative")
+endif()
+if (CMAKE_SIZEOF_VOID_P LESS 8 AND NNG_RECVMAXSZ_DEFAULT GREATER 4294967295)
+    message(FATAL_ERROR "NNG_RECVMAXSZ_DEFAULT cannot exceed 4294967295 on 32-bit platforms")
+endif()
+if (NNG_RECVMAXSZ_DEFAULT GREATER 1152921504606846975)
+    message(FATAL_ERROR "NNG_RECVMAXSZ_DEFAULT cannot exceed 2^60-1")
+endif()
+if (NNG_RECVMAXSZ_DEFAULT GREATER 4294967295)
+    message(WARNING "NNG_RECVMAXSZ_DEFAULT above 4GiB will not be compatible with 32-bit peers")
+endif()
+add_definitions(-DNNG_RECVMAXSZ_DEFAULT=${NNG_RECVMAXSZ_DEFAULT})
+
 #  Platform checks.
 
 if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
@@ -178,6 +231,7 @@ include(CheckSanitizer)
 CheckSanitizer()
 if (NOT NNG_SANITIZER STREQUAL "none")
     set(NNG_SANITIZER_FLAGS "-fsanitize=${NNG_SANITIZER}")
+    add_definitions(-DNNG_SANITIZER)
 endif ()
 
 if (NNG_ENABLE_COVERAGE)
@@ -185,7 +239,7 @@ if (NNG_ENABLE_COVERAGE)
     # is older than that, you will need to find something newer.  For
     # correct reporting, we always turn off all optimizations.
     if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        set(NNG_COVERAGE_C_FLAGS "-g -O0 --coverage")
+        set(NNG_COVERAGE_C_FLAGS "-g -O0 --coverage -fprofile-update=atomic")
         set(CMAKE_SHARED_LINKER_FLAGS --coverage)
     elseif (CMAKE_C_COMPILER_ID MATCHES "Clang")
         set(NNG_COVERAGE_C_FLAGS "-g -O0 --coverage")
@@ -193,6 +247,7 @@ if (NNG_ENABLE_COVERAGE)
     else ()
         message(FATAL_ERROR "Unable to enable coverage for your compiler.")
     endif ()
+    add_definitions(-DNNG_COVERAGE)
 endif ()
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${NNG_WARN_FLAGS} ${NNG_COVERAGE_C_FLAGS} ${NNG_SANITIZER_FLAGS}")
@@ -206,6 +261,24 @@ if (NOT WIN32 AND NOT CYGWIN)
         add_definitions(-DNNG_HIDDEN_VISIBILITY)
     endif ()
 endif ()
+
+# Detect endianness -- this only handles little and big endian.
+# PDP users, sorry, but you're out of luck.'
+if (DEFINED CMAKE_LANG_C_BYTE_ORDER)
+    if (CMAKE_LANG_BYTE_ORDER EQUAL BIG_ENDIAN)
+        add_definitions(-DNNG_BIG_ENDIAN=1)
+    else()
+        add_definitions(-DNNG_LITTLE_ENDIAN=1)
+    endif()
+else()
+    include(TestBigEndian)
+    test_big_endian(NNG_BIG_ENDIAN)
+    if (NNG_BIG_ENDIAN)
+        add_definitions(-DNNG_BIG_ENDIAN=1)
+    else()
+        add_definitions(-DNNG_LITTLE_ENDIAN=1)
+    endif()
+endif()
 
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     add_definitions(-DNNG_PLATFORM_POSIX)
@@ -250,6 +323,7 @@ elseif (CMAKE_SYSTEM_NAME MATCHES "SunOS")
     add_definitions(-DNNG_PLATFORM_POSIX)
     add_definitions(-DNNG_PLATFORM_SUNOS)
     set(NNG_PLATFORM_POSIX ON)
+    set(NNG_PLATFORM_SUNOS ON)
 
 elseif (CMAKE_SYSTEM_NAME MATCHES "Windows")
     add_definitions(-DNNG_PLATFORM_WINDOWS)
@@ -293,15 +367,26 @@ endif ()
 
 #  Build the tools
 
-#add_subdirectory(docs/man)
-
 set(CPACK_PACKAGE_NAME ${PROJECT_NAME})
 set(CPACK_PACKAGE_VERSION ${NNG_PACKAGE_VERSION})
+set(CPACK_PACKAGE_VERSION_MAJOR ${NNG_MAJOR_VERSION})
+set(CPACK_PACKAGE_VERSION_MINOR ${NNG_MINOR_VERSION})
+set(CPACK_PACKAGE_VERSION_PATCH ${NNG_PATCH_VERSION})
 set(CPACK_PACKAGE_CONTACT "nanomsg@freelists.org")
 set(CPACK_PACKAGE_VENDOR "nanomsg.org")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "nanomsg next generation library")
 set(CPACK_SOURCE_GENERATOR "TBZ2;TGZ;ZIP")
-set(CPACK_SOURCE_IGNORE_FILES "/build/;/.git/;~$;${CPACK_SOURCE_IGNORE_FILES}")
+# Keep workspace-local state and CPack's own output out of source releases.
+set(CPACK_SOURCE_IGNORE_FILES
+    "/build/"
+    "/.git/"
+    "/.context/"
+    "/_CPack_Packages/"
+    "/docs/book/"
+    "/${PROJECT_NAME}-v.*[.]tar[.](bz2|gz)$"
+    "/${PROJECT_NAME}-v.*[.]zip$"
+    "~$"
+    "${CPACK_SOURCE_IGNORE_FILES}")
 set(CPACK_SOURCE_PACKAGE_FILE_NAME
         "${PROJECT_NAME}-v${NNG_PACKAGE_VERSION}-src")
 set(CPACK_RESOURCE_FILE_LICENSE ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE.txt)

@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -18,6 +18,10 @@
 #include <malloc.h>
 #include <stdio.h>
 
+#ifndef NNG_UDP_SOCK_BUFSZ
+#define NNG_UDP_SOCK_BUFSZ (1024 * 1024)
+#endif
+
 struct nni_plat_udp {
 	SOCKET           s;
 	nni_mtx          lk;
@@ -33,10 +37,29 @@ struct nni_plat_udp {
 static void udp_recv_cb(nni_win_io *, int, size_t);
 static void udp_recv_start(nni_plat_udp *);
 
+static void
+nni_win_udp_set_bufsize(SOCKET s)
+{
+#if defined(SOL_SOCKET) && (defined(SO_RCVBUF) || defined(SO_SNDBUF))
+	int bufsz = NNG_UDP_SOCK_BUFSZ;
+
+#ifdef SO_RCVBUF
+	(void) setsockopt(
+	    s, SOL_SOCKET, SO_RCVBUF, (char *) &bufsz, sizeof(bufsz));
+#endif
+#ifdef SO_SNDBUF
+	(void) setsockopt(
+	    s, SOL_SOCKET, SO_SNDBUF, (char *) &bufsz, sizeof(bufsz));
+#endif
+#else
+	NNI_ARG_UNUSED(s);
+#endif
+}
+
 // nni_plat_udp_open initializes a UDP socket, binding to the local
 // address specified specified.
 int
-nni_plat_udp_open(nni_plat_udp **udpp, nni_sockaddr *sa)
+nni_plat_udp_open(nni_plat_udp **udpp, const nni_sockaddr *sa)
 {
 	nni_plat_udp    *u;
 	SOCKADDR_STORAGE ss;
@@ -61,6 +84,7 @@ nni_plat_udp_open(nni_plat_udp **udpp, nni_sockaddr *sa)
 		nni_plat_udp_close(u);
 		return (rv);
 	}
+	nni_win_udp_set_bufsize(u->s);
 	// Don't inherit the handle (CLOEXEC really).
 	SetHandleInformation((HANDLE) u->s, HANDLE_FLAG_INHERIT, 0);
 	no = 0;
@@ -85,9 +109,8 @@ nni_plat_udp_open(nni_plat_udp **udpp, nni_sockaddr *sa)
 	return (rv);
 }
 
-// nni_plat_udp_close closes the underlying UDP socket.
 void
-nni_plat_udp_close(nni_plat_udp *u)
+nni_plat_udp_stop(nni_plat_udp *u)
 {
 	nni_mtx_lock(&u->lk);
 	u->closed = true;
@@ -98,6 +121,13 @@ nni_plat_udp_close(nni_plat_udp *u)
 		nni_cv_wait(&u->cv);
 	}
 	nni_mtx_unlock(&u->lk);
+}
+
+// nni_plat_udp_close closes the underlying UDP socket.
+void
+nni_plat_udp_close(nni_plat_udp *u)
+{
+	nni_plat_udp_stop(u);
 
 	if (u->s != INVALID_SOCKET) {
 		closesocket(u->s);
@@ -122,9 +152,7 @@ nni_plat_udp_send(nni_plat_udp *u, nni_aio *aio)
 	int              rv;
 	DWORD            nsent;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
+	nni_aio_reset(aio);
 	sa = nni_aio_get_input(aio, 0);
 	if ((tolen = nni_win_nn2sockaddr(&to, sa)) < 0) {
 		nni_aio_finish_error(aio, NNG_EADDRINVAL);
@@ -171,7 +199,7 @@ nni_plat_udp_send(nni_plat_udp *u, nni_aio *aio)
 }
 
 static void
-udp_recv_cancel(nni_aio *aio, void *arg, int rv)
+udp_recv_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
 	nni_plat_udp *u = arg;
 	nni_mtx_lock(&u->lk);
@@ -204,9 +232,11 @@ udp_recv_cb(nni_win_io *io, int rv, size_t num)
 		u->cancel_rv = 0;
 	}
 
-	// convert address from Windows form...
-	if ((sa = nni_aio_get_input(aio, 0)) != NULL) {
-		if (nni_win_sockaddr2nn(sa, &u->rxsa) != 0) {
+	// Failed or cancelled receives do not supply a source address. Do not
+	// replace their error with an address conversion failure or copy an
+	// address left over from an earlier receive.
+	if (rv == 0 && (sa = nni_aio_get_input(aio, 0)) != NULL) {
+		if (nni_win_sockaddr2nn(sa, &u->rxsa, sizeof(u->rxsa)) != 0) {
 			rv  = NNG_EADDRINVAL;
 			num = 0;
 		}
@@ -280,19 +310,15 @@ again:
 void
 nni_plat_udp_recv(nni_plat_udp *u, nni_aio *aio)
 {
-	int rv;
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
+	nni_aio_reset(aio);
 	nni_mtx_lock(&u->lk);
 	if (u->closed) {
 		nni_mtx_unlock(&u->lk);
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 		return;
 	}
-	if ((rv = nni_aio_schedule(aio, udp_recv_cancel, u)) != 0) {
+	if (!nni_aio_start(aio, udp_recv_cancel, u)) {
 		nni_mtx_unlock(&u->lk);
-		nni_aio_finish_error(aio, rv);
 		return;
 	}
 	nni_list_append(&u->rxq, aio);
@@ -312,7 +338,7 @@ nni_plat_udp_sockname(nni_plat_udp *udp, nni_sockaddr *sa)
 	if (getsockname(udp->s, (SOCKADDR *) &ss, &sz) < 0) {
 		return (nni_win_error(GetLastError()));
 	}
-	return (nni_win_sockaddr2nn(sa, &ss));
+	return (nni_win_sockaddr2nn(sa, &ss, sz));
 }
 
 // Joining a multicast group is different than binding to a multicast

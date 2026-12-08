@@ -1,5 +1,5 @@
 #
-# Copyright 2020 Staysail Systems, Inc. <info@staysail.tech>
+# Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 # Copyright 2018 Capitar IT Group BV <info@capitar.com>
 #
 # This software is supplied under the terms of the MIT License, a
@@ -12,13 +12,14 @@
 nng_directory(ws)
 
 if (NNG_TRANSPORT_WS OR NNG_TRANSPORT_WSS)
-    set(WS_ON ON)
+    nng_sources(websocket.c)
 endif()
 
-nng_defines_if(NNG_TRANSPORT_WS NNG_TRANSPORT_WS)
-nng_defines_if(NNG_TRANSPORT_WSS NNG_TRANSPORT_WSS)
-nng_sources_if(WS_ON websocket.c)
-nng_headers_if(WS_ON nng/transport/ws/websocket.h)
-nng_test_if(WS_ON ws_test)
-
-
+if (NNG_TRANSPORT_WS)
+    nng_defines(NNG_TRANSPORT_WS)
+    nng_test(ws_test)
+endif()
+if (NNG_TRANSPORT_WSS)
+    nng_defines(NNG_TRANSPORT_WSS)
+    nng_test(wss_test)
+endif()

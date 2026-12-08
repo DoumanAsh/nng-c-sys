@@ -1,5 +1,5 @@
 //
-// Copyright 2020 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -7,26 +7,24 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <nuts.h>
+#include "../../../testing/nuts.h"
 
 static void
 test_push_identity(void)
 {
-	nng_socket s;
-	int        p;
-	char *     n;
+	nng_socket  s;
+	uint16_t    p;
+	const char *n;
 
 	NUTS_PASS(nng_push0_open(&s));
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PROTO, &p));
+	NUTS_PASS(nng_socket_proto_id(s, &p));
 	NUTS_TRUE(p == NUTS_PROTO(5u, 0u)); // 80
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PEER, &p));
+	NUTS_PASS(nng_socket_peer_id(s, &p));
 	NUTS_TRUE(p == NUTS_PROTO(5u, 1u)); // 81
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PROTONAME, &n));
+	NUTS_PASS(nng_socket_proto_name(s, &n));
 	NUTS_MATCH(n, "push");
-	nng_strfree(n);
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PEERNAME, &n));
+	NUTS_PASS(nng_socket_peer_name(s, &n));
 	NUTS_MATCH(n, "pull");
-	nng_strfree(n);
 	NUTS_CLOSE(s);
 }
 
@@ -34,7 +32,7 @@ static void
 test_push_cannot_recv(void)
 {
 	nng_socket s;
-	nng_msg *  m = NULL;
+	nng_msg   *m = NULL;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_FAIL(nng_recvmsg(s, &m, 0), NNG_ENOTSUP);
@@ -59,7 +57,7 @@ test_push_not_readable(void)
 	nng_socket s;
 
 	NUTS_PASS(nng_push0_open(&s));
-	NUTS_FAIL(nng_socket_get_int(s, NNG_OPT_RECVFD, &fd), NNG_ENOTSUP);
+	NUTS_FAIL(nng_socket_get_recv_poll_fd(s, &fd), NNG_ENOTSUP);
 	NUTS_CLOSE(s);
 }
 
@@ -74,7 +72,7 @@ test_push_poll_writable(void)
 	NUTS_PASS(nng_push0_open(&push));
 	NUTS_PASS(nng_socket_set_ms(pull, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(push, NNG_OPT_SENDTIMEO, 1000));
-	NUTS_PASS(nng_socket_get_int(push, NNG_OPT_SENDFD, &fd));
+	NUTS_PASS(nng_socket_get_send_poll_fd(push, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// This tests unbuffered sockets for now.
@@ -118,7 +116,7 @@ test_push_poll_buffered(void)
 	NUTS_PASS(nng_socket_set_ms(pull, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(push, NNG_OPT_SENDTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_int(push, NNG_OPT_SENDBUF, 2));
-	NUTS_PASS(nng_socket_get_int(push, NNG_OPT_SENDFD, &fd));
+	NUTS_PASS(nng_socket_get_send_poll_fd(push, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// We can write two message while unbuffered.
@@ -168,7 +166,7 @@ test_push_poll_truncate(void)
 	NUTS_PASS(nng_socket_set_ms(pull, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(push, NNG_OPT_SENDTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_int(push, NNG_OPT_SENDBUF, 3));
-	NUTS_PASS(nng_socket_get_int(push, NNG_OPT_SENDFD, &fd));
+	NUTS_PASS(nng_socket_get_send_poll_fd(push, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// We can write two message while unbuffered.
@@ -210,10 +208,10 @@ test_push_poll_truncate(void)
 void
 test_push_validate_peer(void)
 {
-	nng_socket s1, s2;
-	nng_stat * stats;
-	nng_stat * reject;
-	char *     addr;
+	nng_socket      s1, s2;
+	nng_stat       *stats;
+	const nng_stat *reject;
+	char           *addr;
 
 	NUTS_ADDR(addr, "inproc");
 
@@ -242,8 +240,8 @@ static void
 test_push_send_aio_stopped(void)
 {
 	nng_socket s;
-	nng_aio *  aio;
-	nng_msg *  m;
+	nng_aio   *aio;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
@@ -251,9 +249,9 @@ test_push_send_aio_stopped(void)
 
 	nng_aio_set_msg(aio, m);
 	nng_aio_stop(aio);
-	nng_send_aio(s, aio);
+	nng_socket_send(s, aio);
 	nng_aio_wait(aio);
-	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ESTOPPED);
 	NUTS_CLOSE(s);
 	nng_aio_free(aio);
 	nng_msg_free(m);
@@ -263,16 +261,16 @@ static void
 test_push_close_send(void)
 {
 	nng_socket s;
-	nng_aio *  aio;
-	nng_msg *  m;
+	nng_aio   *aio;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 	NUTS_PASS(nng_msg_alloc(&m, 0));
 	nng_aio_set_timeout(aio, 1000);
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(s, aio);
-	NUTS_PASS(nng_close(s));
+	nng_socket_send(s, aio);
+	NUTS_CLOSE(s);
 	nng_aio_wait(aio);
 	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
 
@@ -284,8 +282,8 @@ static void
 test_push_send_nonblock(void)
 {
 	nng_socket s;
-	nng_aio *  aio;
-	nng_msg *  m;
+	nng_aio   *aio;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
@@ -293,7 +291,7 @@ test_push_send_nonblock(void)
 
 	nng_aio_set_timeout(aio, 0); // Instant timeout
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(s, aio);
+	nng_socket_send(s, aio);
 
 	nng_aio_wait(aio);
 	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
@@ -306,8 +304,8 @@ static void
 test_push_send_timeout(void)
 {
 	nng_socket s;
-	nng_aio *  aio;
-	nng_msg *  m;
+	nng_aio   *aio;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
@@ -315,7 +313,7 @@ test_push_send_timeout(void)
 
 	nng_aio_set_timeout(aio, 10);
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(s, aio);
+	nng_socket_send(s, aio);
 
 	nng_aio_wait(aio);
 	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
@@ -328,8 +326,8 @@ static void
 test_push_send_cancel(void)
 {
 	nng_socket s;
-	nng_aio *  aio;
-	nng_msg *  m;
+	nng_aio   *aio;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
@@ -337,7 +335,7 @@ test_push_send_cancel(void)
 
 	nng_aio_set_timeout(aio, 1000);
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(s, aio);
+	nng_socket_send(s, aio);
 	nng_aio_abort(aio, NNG_ECANCELED);
 
 	nng_aio_wait(aio);
@@ -352,8 +350,8 @@ test_push_send_late_unbuffered(void)
 {
 	nng_socket s;
 	nng_socket pull;
-	nng_aio *  aio;
-	nng_msg *  m;
+	nng_aio   *aio;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_pull0_open(&pull));
@@ -363,7 +361,7 @@ test_push_send_late_unbuffered(void)
 
 	nng_aio_set_timeout(aio, 1000);
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(s, aio);
+	nng_socket_send(s, aio);
 
 	NUTS_MARRY(s, pull);
 
@@ -375,14 +373,13 @@ test_push_send_late_unbuffered(void)
 	nng_aio_free(aio);
 }
 
-
 static void
 test_push_send_late_buffered(void)
 {
 	nng_socket s;
 	nng_socket pull;
-	nng_aio *  aio;
-	nng_msg *  m;
+	nng_aio   *aio;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_pull0_open(&pull));
@@ -393,7 +390,7 @@ test_push_send_late_buffered(void)
 
 	nng_aio_set_timeout(aio, 1000);
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(s, aio);
+	nng_socket_send(s, aio);
 
 	NUTS_MARRY(s, pull);
 
@@ -412,7 +409,7 @@ test_push_cooked(void)
 	bool       b;
 
 	NUTS_PASS(nng_push0_open(&s));
-	NUTS_PASS(nng_socket_get_bool(s, NNG_OPT_RAW, &b));
+	NUTS_PASS(nng_socket_raw(s, &b));
 	NUTS_TRUE(!b);
 	NUTS_CLOSE(s);
 }
@@ -483,25 +480,84 @@ test_push_send_buffer(void)
 	nng_socket s;
 	int        v;
 	bool       b;
-	size_t     sz;
 
 	NUTS_PASS(nng_push0_open(&s));
 	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_SENDBUF, &v));
 	NUTS_TRUE(v == 0);
 	NUTS_FAIL(nng_socket_get_bool(s, NNG_OPT_SENDBUF, &b), NNG_EBADTYPE);
-	sz = 1;
-	NUTS_FAIL(nng_socket_get(s, NNG_OPT_SENDBUF, &b, &sz), NNG_EINVAL);
 	NUTS_FAIL(nng_socket_set_int(s, NNG_OPT_SENDBUF, -1), NNG_EINVAL);
 	NUTS_FAIL(nng_socket_set_int(s, NNG_OPT_SENDBUF, 100000), NNG_EINVAL);
-	NUTS_FAIL(nng_socket_set_bool(s, NNG_OPT_SENDBUF, false), NNG_EBADTYPE);
-	NUTS_FAIL(nng_socket_set(s, NNG_OPT_SENDBUF, &b, 1), NNG_EINVAL);
+	NUTS_FAIL(
+	    nng_socket_set_bool(s, NNG_OPT_SENDBUF, false), NNG_EBADTYPE);
 	NUTS_PASS(nng_socket_set_int(s, NNG_OPT_SENDBUF, 100));
 	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_SENDBUF, &v));
 	NUTS_TRUE(v == 100);
 	NUTS_CLOSE(s);
 }
 
+static void
+test_push_stats(void)
+{
+#ifdef NNG_ENABLE_STATS
+	for (int raw = 0; raw < 2; raw++) {
+		nng_socket push, pull;
+		nng_msg   *msg;
+		nng_aio   *aio;
+
+		NUTS_PASS(
+		    raw ? nng_push0_open_raw(&push) : nng_push0_open(&push));
+		NUTS_PASS(nng_pull0_open(&pull));
+		NUTS_PASS(nng_socket_set_int(push, NNG_OPT_SENDBUF, 1));
+		NUTS_PASS(nng_socket_set_ms(pull, NNG_OPT_RECVTIMEO, 1000));
+		NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+		nng_aio_set_timeout(aio, 1000);
+		NUTS_SEND(push, "buffered");
+		NUTS_STAT(push, "tx_queued", NNG_UNIT_MESSAGES, 1);
+		NUTS_STAT(push, "tx_direct", NNG_UNIT_MESSAGES, 0);
+		NUTS_STAT(push, "tx_blocked", NNG_UNIT_MESSAGES, 0);
+
+		// Cancellation leaves ownership with the sender and isn't a
+		// send.
+		NUTS_PASS(nng_msg_alloc(&msg, 0));
+		nng_aio_set_msg(aio, msg);
+		nng_socket_send(push, aio);
+		NUTS_STAT(push, "tx_blocked", NNG_UNIT_MESSAGES, 1);
+		nng_aio_cancel(aio);
+		nng_aio_wait(aio);
+		NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+		NUTS_TRUE(nng_aio_get_msg(aio) == msg);
+		NUTS_STAT(push, "tx_queued", NNG_UNIT_MESSAGES, 1);
+
+		// This deferred send will enter the buffer when a pipe
+		// connects.
+		nng_socket_send(push, aio);
+		NUTS_STAT(push, "tx_blocked", NNG_UNIT_MESSAGES, 2);
+		NUTS_MARRY(push, pull);
+		nng_aio_wait(aio);
+		NUTS_PASS(nng_aio_result(aio));
+		NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+		NUTS_RECV(pull, "buffered");
+		NUTS_PASS(nng_recvmsg(pull, &msg, 0));
+		nng_msg_free(msg);
+		NUTS_STAT(push, "tx_queued", NNG_UNIT_MESSAGES, 2);
+		NUTS_STAT(push, "tx_direct", NNG_UNIT_MESSAGES, 0);
+
+		NUTS_PASS(nng_socket_set_int(push, NNG_OPT_SENDBUF, 0));
+		NUTS_SEND(push, "direct");
+		NUTS_RECV(pull, "direct");
+		NUTS_STAT(push, "tx_direct", NNG_UNIT_MESSAGES, 1);
+		NUTS_STAT(push, "tx_queued", NNG_UNIT_MESSAGES, 2);
+		nng_aio_free(aio);
+		NUTS_CLOSE(push);
+		NUTS_CLOSE(pull);
+	}
+#else
+	NUTS_SKIP("Statistics disabled");
+#endif
+}
+
 TEST_LIST = {
+	{ "push stats", test_push_stats },
 	{ "push identity", test_push_identity },
 	{ "push cannot recv", test_push_cannot_recv },
 	{ "push no context", test_push_no_context },

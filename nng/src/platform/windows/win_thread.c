@@ -1,5 +1,5 @@
 //
-// Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -22,6 +22,8 @@ static pfnSetThreadDescription set_thread_desc;
 // mingw does not define InterlockedAddNoFence64, use the mingw equivalent
 #if defined(__MINGW32__) || defined(__MINGW64__)
 #define InterlockedAddNoFence(a, b) __atomic_add_fetch(a, b, __ATOMIC_RELAXED)
+#define InterlockedIncrementNoFence(a) \
+	__atomic_add_fetch(a, 1, __ATOMIC_RELAXED)
 #define InterlockedAddNoFence64(a, b) \
 	__atomic_add_fetch(a, b, __ATOMIC_RELAXED)
 #define InterlockedIncrementAcquire64(a) \
@@ -37,20 +39,19 @@ static pfnSetThreadDescription set_thread_desc;
 void *
 nni_alloc(size_t sz)
 {
-	return (sz > 0 ? malloc(sz) : NULL);
+	return (sz > 0 ? nni_malloc_fn(sz) : NULL);
 }
 
 void *
 nni_zalloc(size_t sz)
 {
-	return (sz > 0 ? calloc(1, sz) : NULL);
+	return (sz > 0 ? nni_calloc_fn(1, sz) : NULL);
 }
 
 void
 nni_free(void *b, size_t z)
 {
-	NNI_ARG_UNUSED(z);
-	free(b);
+	nni_free_fn(b, z);
 }
 
 void
@@ -62,6 +63,7 @@ nni_plat_mtx_init(nni_plat_mtx *mtx)
 void
 nni_plat_mtx_fini(nni_plat_mtx *mtx)
 {
+	NNI_ARG_UNUSED(mtx);
 }
 
 void
@@ -74,42 +76,6 @@ void
 nni_plat_mtx_unlock(nni_plat_mtx *mtx)
 {
 	ReleaseSRWLockExclusive(&mtx->srl);
-}
-
-void
-nni_rwlock_init(nni_rwlock *rwl)
-{
-	InitializeSRWLock(&rwl->rwl);
-}
-
-void
-nni_rwlock_fini(nni_rwlock *rwl)
-{
-	rwl->exclusive = FALSE;
-}
-
-void
-nni_rwlock_rdlock(nni_rwlock *rwl)
-{
-	AcquireSRWLockShared(&rwl->rwl);
-}
-
-void
-nni_rwlock_wrlock(nni_rwlock *rwl)
-{
-	AcquireSRWLockExclusive(&rwl->rwl);
-	rwl->exclusive = TRUE;
-}
-
-void
-nni_rwlock_unlock(nni_rwlock *rwl)
-{
-	if (rwl->exclusive) {
-		rwl->exclusive = FALSE;
-		ReleaseSRWLockExclusive(&rwl->rwl);
-	} else {
-		ReleaseSRWLockShared(&rwl->rwl);
-	}
 }
 
 void
@@ -323,10 +289,22 @@ nni_atomic_init(nni_atomic_int *v)
 	InterlockedExchange(&v->v, 0);
 }
 
+int
+nni_atomic_or(nni_atomic_int *v, int mask)
+{
+	return (InterlockedOr(&v->v, mask));
+}
+
+int
+nni_atomic_and(nni_atomic_int *v, int mask)
+{
+	return (InterlockedAnd(&v->v, mask));
+}
+
 void
 nni_atomic_inc(nni_atomic_int *v)
 {
-	(void) InterlockedIncrementAcquire(&v->v);
+	(void) InterlockedIncrementNoFence(&v->v);
 }
 
 int
@@ -349,7 +327,8 @@ nni_atomic_cas(nni_atomic_int *v, int comp, int new)
 	return (old == comp);
 }
 
-static unsigned int __stdcall nni_plat_thr_main(void *arg)
+static unsigned int __stdcall
+nni_plat_thr_main(void *arg)
 {
 	nni_plat_thr *thr = arg;
 
@@ -416,8 +395,6 @@ nni_plat_thr_set_name(nni_plat_thr *thr, const char *name)
 	}
 }
 
-static LONG plat_inited = 0;
-
 int
 nni_plat_ncpu(void)
 {
@@ -428,41 +405,60 @@ nni_plat_ncpu(void)
 }
 
 int
-nni_plat_init(int (*helper)(void))
+nni_plat_init(nng_init_params *params)
 {
 	int            rv   = 0;
 	static SRWLOCK lock = SRWLOCK_INIT;
 
-	if (plat_inited) {
-		return (0); // fast path
-	}
-
 	AcquireSRWLockExclusive(&lock);
 
-	if (!plat_inited) {
-		// Let's look up the function to set thread descriptions.
-		hKernel32 = LoadLibrary(TEXT("kernel32.dll"));
-		if (hKernel32 != NULL) {
-			set_thread_desc =
-			    (pfnSetThreadDescription) GetProcAddress(
-			        hKernel32, "SetThreadDescription");
-		}
+	// Let's look up the function to set thread descriptions.
+	hKernel32 = LoadLibrary(TEXT("kernel32.dll"));
+	if (hKernel32 != NULL) {
+		union {
+			FARPROC                 source;
+			pfnSetThreadDescription target;
+		} thread_desc;
 
-		if (((rv = nni_win_io_sysinit()) != 0) ||
-		    ((rv = nni_win_ipc_sysinit()) != 0) ||
-		    ((rv = nni_win_tcp_sysinit()) != 0) ||
-		    ((rv = nni_win_udp_sysinit()) != 0) ||
-		    ((rv = nni_win_resolv_sysinit()) != 0)) {
-			goto out;
-		}
-
-		helper();
-		plat_inited = 1;
+		thread_desc.source =
+		    GetProcAddress(hKernel32, "SetThreadDescription");
+		set_thread_desc = thread_desc.target;
 	}
 
-out:
-	ReleaseSRWLockExclusive(&lock);
+	if ((rv = nni_win_io_sysinit(params)) != 0) {
+		goto fail_library;
+	}
+	if ((rv = nni_win_ipc_sysinit()) != 0) {
+		goto fail_io;
+	}
+	if ((rv = nni_win_tcp_sysinit()) != 0) {
+		goto fail_ipc;
+	}
+	if ((rv = nni_win_udp_sysinit()) != 0) {
+		goto fail_tcp;
+	}
+	if ((rv = nni_win_resolv_sysinit(params)) != 0) {
+		goto fail_udp;
+	}
 
+	ReleaseSRWLockExclusive(&lock);
+	return (0);
+
+fail_udp:
+	nni_win_udp_sysfini();
+fail_tcp:
+	nni_win_tcp_sysfini();
+fail_ipc:
+	nni_win_ipc_sysfini();
+fail_io:
+	nni_win_io_sysfini();
+fail_library:
+	if (hKernel32 != NULL) {
+		FreeLibrary(hKernel32);
+		hKernel32 = NULL;
+	}
+	set_thread_desc = NULL;
+	ReleaseSRWLockExclusive(&lock);
 	return (rv);
 }
 
@@ -474,11 +470,11 @@ nni_plat_fini(void)
 	nni_win_udp_sysfini();
 	nni_win_tcp_sysfini();
 	nni_win_io_sysfini();
-	WSACleanup();
 	if (hKernel32 != NULL) {
 		FreeLibrary(hKernel32);
+		hKernel32 = NULL;
 	}
-	plat_inited = 0;
+	set_thread_desc = NULL;
 }
 
 #endif

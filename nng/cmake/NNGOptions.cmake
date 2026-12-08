@@ -1,5 +1,5 @@
 #
-# Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+# Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 #
 # This software is supplied under the terms of the MIT License, a
 # copy of which should be located in the distribution where this
@@ -18,13 +18,14 @@ else ()
 endif ()
 
 # Global options.
-option(BUILD_SHARED_LIBS "Build shared library" ${BUILD_SHARED_LIBS})
+option(BUILD_SHARED_LIBS "Build shared library" ON)
 
 # We only build command line tools and tests if we are not in a
 # cross-compile situation.  Cross-compiling users who still want to
 # build these must enable them explicitly.  Some of these switches
 # must be enabled rather early as we use their values later.
 option(NNG_TESTS "Build and run tests." ${NNG_NATIVE_BUILD})
+option(NNG_HTTP_INTEROP_TESTS "Build HTTP client interoperability tests." OFF)
 option(NNG_TOOLS "Build extra tools." ${NNG_NATIVE_BUILD})
 option(NNG_ENABLE_NNGCAT "Enable building nngcat utility." ${NNG_TOOLS})
 option(NNG_ENABLE_COVERAGE "Enable coverage reporting." OFF)
@@ -38,11 +39,6 @@ option(NNG_ENABLE_COVERAGE "Enable coverage reporting." OFF)
 # Note: Currently this breaks the test suite, so we only do it
 # for the public library.
 option(NNG_ELIDE_DEPRECATED "Elide deprecated functionality." OFF)
-
-# Turning off the compatibility layer can save some space, and
-# compilation time, but may break legacy applications  It should
-# be left enabled when building a shared library.
-option(NNG_ENABLE_COMPAT "Enable legacy nanomsg API." ON)
 
 option(NNG_ENABLE_STATS "Enable statistics." ON)
 mark_as_advanced(NNG_ENABLE_STATS)
@@ -126,7 +122,8 @@ option (NNG_TRANSPORT_TCP "Enable TCP transport." ON)
 mark_as_advanced(NNG_TRANSPORT_TCP)
 
 # TLS transport
-option (NNG_TRANSPORT_TLS "Enable TLS transport." ON)
+CMAKE_DEPENDENT_OPTION(NNG_TRANSPORT_TLS "Enable TLS transport." ON
+    "NNG_ENABLE_TLS" OFF)
 mark_as_advanced(NNG_TRANSPORT_TLS)
 
 # WebSocket
@@ -137,17 +134,19 @@ CMAKE_DEPENDENT_OPTION(NNG_TRANSPORT_WSS "Enable WSS transport." ON
         "NNG_ENABLE_TLS" OFF)
 mark_as_advanced(NNG_TRANSPORT_WSS)
 
-option (NNG_TRANSPORT_FDC "Enable File Descriptor transport (EXPERIMENTAL)" ON)
+option (NNG_TRANSPORT_FDC "Enable socket transport." ON)
 mark_as_advanced(NNG_TRANSPORT_FDC)
 
-# ZeroTier
-option (NNG_TRANSPORT_ZEROTIER "Enable ZeroTier transport (requires libzerotiercore)." OFF)
-mark_as_advanced(NNG_TRANSPORT_ZEROTIER)
+option (NNG_TRANSPORT_UDP "Enable UDP transport" ON)
+mark_as_advanced(NNG_TRANSPORT_UDP)
+
+CMAKE_DEPENDENT_OPTION(NNG_TRANSPORT_DTLS
+    "Enable DTLS transport" ON
+    "NNG_ENABLE_TLS" OFF)
+mark_as_advanced(NNG_TRANSPORT_DTLS)
 
 if (NNG_TRANSPORT_WS OR NNG_TRANSPORT_WSS)
     # Make sure things we *MUST* have are enabled.
     set(NNG_SUPP_WEBSOCKET ON)
     set(NNG_SUPP_HTTP ON)
-    set(NNG_SUPP_BASE64 ON)
-    set(NNG_SUPP_SHA1 ON)
 endif()

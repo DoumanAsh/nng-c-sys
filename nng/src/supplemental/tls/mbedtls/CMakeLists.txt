@@ -1,5 +1,5 @@
 #
-# Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+# Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 #
 # This software is supplied under the terms of the MIT License, a
 # copy of which should be located in the distribution where this
@@ -13,9 +13,7 @@ if (NNG_TLS_ENGINE STREQUAL "mbed")
         Linking against Mbed TLS may change license terms.
         Consult a lawyer and the license files for details.
         ************************************************************")
-    nng_sources(tls.c)
-    nng_defines(NNG_TLS_ENGINE_INIT=nng_tls_engine_init_mbed)
-    nng_defines(NNG_TLS_ENGINE_FINI=nng_tls_engine_fini_mbed)
+    nng_sources(mbedtls.c)
     nng_defines(NNG_SUPP_TLS)
     # For now Mbed TLS has PSK unconditionally
     nng_defines(NNG_SUPP_TLS_PSK)
@@ -32,11 +30,15 @@ if (NNG_TLS_ENGINE STREQUAL "mbed")
         # avoid confounding any other package consumers, and we honor overrides.
         if (NOT (DEFINED CMAKE_FIND_PACKAGE_PREFER_CONFIG))
             set(CMAKE_FIND_PACKAGE_PREFER_CONFIG TRUE)
-            find_package(MbedTLS REQUIRED)
+            nng_find_package(MbedTLS)
             unset(CMAKE_FIND_PACKAGE_PREFER_CONFIG)
         else()
-            find_package(MbedTLS REQUIRED)
+            nng_find_package(MbedTLS)
         endif()
-        nng_link_libraries_public(MbedTLS::mbedtls MbedTLS::mbedcrypto MbedTLS::mbedx509)
+        if (TARGET MbedTLS::tfpsacrypto)
+            nng_link_libraries_public(MbedTLS::mbedtls MbedTLS::tfpsacrypto MbedTLS::mbedx509)
+        else()
+            nng_link_libraries_public(MbedTLS::mbedtls MbedTLS::mbedcrypto MbedTLS::mbedx509)
+        endif()
     endif()
 endif()

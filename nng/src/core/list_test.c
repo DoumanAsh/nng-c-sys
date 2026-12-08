@@ -7,9 +7,8 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include "nng_impl.h"
-#include "stubs.h"
-#include <nuts.h>
+#include "../testing/nuts.h"
+#include "list.h"
 
 typedef struct {
 	int           pad[2];
@@ -116,8 +115,8 @@ test_list_two_items(void)
 }
 
 NUTS_TESTS = {
-    { "list empty", test_list_init_empty },
-    { "list add one", test_list_add_item },
-    { "list add two", test_list_two_items },
-    { NULL, NULL },
+	{ "list empty", test_list_init_empty },
+	{ "list add one", test_list_add_item },
+	{ "list add two", test_list_two_items },
+	{ NULL, NULL },
 };

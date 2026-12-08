@@ -1,5 +1,5 @@
 //
-// Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -46,26 +46,70 @@ nuts_scratch_addr(const char *scheme, size_t sz, char *addr)
 	}
 
 	if ((strncmp(scheme, "tcp", 3) == 0) ||
-	    (strncmp(scheme, "tls", 3) == 0)) {
+	    (strncmp(scheme, "tls", 3) == 0) ||
+	    (strncmp(scheme, "dtls", 4) == 0) ||
+	    (strncmp(scheme, "udp", 3) == 0)) {
+		const char *ip =
+		    strchr(scheme, '6') != NULL ? "[::1]" : "127.0.0.1";
 		(void) snprintf(
-		    addr, sz, "%s://127.0.0.1:%u", scheme, nuts_next_port());
+		    addr, sz, "%s://%s:%u", scheme, ip, nuts_next_port());
 		return;
 	}
 
 	if (strncmp(scheme, "ws", 2) == 0) {
-		(void) snprintf(addr, sz,
-		    "%s://127.0.0.1:%u/nuts%04x%04x%04x%04x", scheme,
-		    nuts_next_port(), nng_random(), nng_random(), nng_random(),
-		    nng_random());
+		const char *ip =
+		    strchr(scheme, '6') != NULL ? "[::1]" : "127.0.0.1";
+		(void) snprintf(addr, sz, "%s://%s:%u/nuts%04x%04x%04x%04x",
+		    scheme, ip, nuts_next_port(), nng_random(), nng_random(),
+		    nng_random(), nng_random());
 		return;
 	}
 
-	if ((strncmp(scheme, "ipc", 3) == 0) ||
-	    (strncmp(scheme, "unix", 4) == 0)) {
+	if (strncmp(scheme, "ipc", 3) == 0) {
 #ifdef _WIN32
-		// Windows doesn't place IPC names in the filesystem.
+		char  tmpdir[NNG_MAXADDRLEN];
+		DWORD n;
+
+		if (((n = GetTempPathA(sizeof(tmpdir), tmpdir)) == 0) ||
+		    (n >= sizeof(tmpdir))) {
+			tmpdir[0] = 0;
+		}
+		(void) snprintf(
+		    addr, sz, "%s://%snuts%08x", scheme, tmpdir, nng_random());
+		return;
+#else
+		char *tmpdir;
+
+		if (((tmpdir = getenv("TMPDIR")) == NULL) &&
+		    ((tmpdir = getenv("TEMP")) == NULL) &&
+		    ((tmpdir = getenv("TMP")) == NULL)) {
+			tmpdir = "/tmp";
+		}
+
+		(void) snprintf(addr, sz, "%s://%s/nuts%04x%04x%04x%04x",
+		    scheme, tmpdir, nng_random(), nng_random(), nng_random(),
+		    nng_random());
+		return;
+#endif
+	}
+	if (strcmp(scheme, "winpipe") == 0) {
+#ifdef _WIN32
 		(void) snprintf(addr, sz, "%s://nuts%04x%04x%04x%04x", scheme,
 		    nng_random(), nng_random(), nng_random(), nng_random());
+		return;
+#endif
+	}
+	if (strncmp(scheme, "unix", 4) == 0) {
+#ifdef _WIN32
+		char  tmpdir[NNG_MAXADDRLEN];
+		DWORD n;
+
+		if (((n = GetTempPathA(sizeof(tmpdir), tmpdir)) == 0) ||
+		    (n >= sizeof(tmpdir))) {
+			tmpdir[0] = 0;
+		}
+		(void) snprintf(
+		    addr, sz, "%s://%snuts%08x", scheme, tmpdir, nng_random());
 		return;
 #else
 		char *tmpdir;
@@ -84,6 +128,103 @@ nuts_scratch_addr(const char *scheme, size_t sz, char *addr)
 	}
 
 	// We should not be here.
+	nng_log_err("NUTS", "Unknown scheme");
+	abort();
+}
+
+void
+nuts_scratch_addr_zero(const char *scheme, size_t sz, char *addr)
+{
+	if ((strcmp(scheme, "inproc") == 0) ||
+	    (strcmp(scheme, "abstract") == 0)) {
+		(void) snprintf(addr, sz, "%s://nuts%04x%04x%04x%04x", scheme,
+		    nng_random(), nng_random(), nng_random(), nng_random());
+		return;
+	}
+
+	if ((strncmp(scheme, "tcp", 3) == 0) ||
+	    (strncmp(scheme, "tls", 3) == 0) ||
+	    (strncmp(scheme, "dtls", 4) == 0) ||
+	    (strncmp(scheme, "udp", 3) == 0)) {
+		const char *ip =
+		    strchr(scheme, '6') != NULL ? "[::1]" : "127.0.0.1";
+		(void) snprintf(addr, sz, "%s://%s:%u", scheme, ip, 0);
+		return;
+	}
+
+	if (strncmp(scheme, "ws", 2) == 0) {
+		const char *ip =
+		    strchr(scheme, '6') != NULL ? "[::1]" : "127.0.0.1";
+		(void) snprintf(addr, sz, "%s://%s:%u/nuts%04x%04x%04x%04x",
+		    scheme, ip, 0, nng_random(), nng_random(), nng_random(),
+		    nng_random());
+		return;
+	}
+
+	if (strncmp(scheme, "ipc", 3) == 0) {
+#ifdef _WIN32
+		char  tmpdir[NNG_MAXADDRLEN];
+		DWORD n;
+
+		if (((n = GetTempPathA(sizeof(tmpdir), tmpdir)) == 0) ||
+		    (n >= sizeof(tmpdir))) {
+			tmpdir[0] = 0;
+		}
+		(void) snprintf(
+		    addr, sz, "%s://%snuts%08x", scheme, tmpdir, nng_random());
+		return;
+#else
+		char *tmpdir;
+
+		if (((tmpdir = getenv("TMPDIR")) == NULL) &&
+		    ((tmpdir = getenv("TEMP")) == NULL) &&
+		    ((tmpdir = getenv("TMP")) == NULL)) {
+			tmpdir = "/tmp";
+		}
+
+		(void) snprintf(addr, sz, "%s://%s/nuts%04x%04x%04x%04x",
+		    scheme, tmpdir, nng_random(), nng_random(), nng_random(),
+		    nng_random());
+		return;
+#endif
+	}
+	if (strcmp(scheme, "winpipe") == 0) {
+#ifdef _WIN32
+		(void) snprintf(addr, sz, "%s://nuts%04x%04x%04x%04x", scheme,
+		    nng_random(), nng_random(), nng_random(), nng_random());
+		return;
+#endif
+	}
+	if (strncmp(scheme, "unix", 4) == 0) {
+#ifdef _WIN32
+		char  tmpdir[NNG_MAXADDRLEN];
+		DWORD n;
+
+		if (((n = GetTempPathA(sizeof(tmpdir), tmpdir)) == 0) ||
+		    (n >= sizeof(tmpdir))) {
+			tmpdir[0] = 0;
+		}
+		(void) snprintf(
+		    addr, sz, "%s://%snuts%08x", scheme, tmpdir, nng_random());
+		return;
+#else
+		char *tmpdir;
+
+		if (((tmpdir = getenv("TMPDIR")) == NULL) &&
+		    ((tmpdir = getenv("TEMP")) == NULL) &&
+		    ((tmpdir = getenv("TMP")) == NULL)) {
+			tmpdir = "/tmp";
+		}
+
+		(void) snprintf(addr, sz, "%s://%s/nuts%04x%04x%04x%04x",
+		    scheme, tmpdir, nng_random(), nng_random(), nng_random(),
+		    nng_random());
+		return;
+#endif
+	}
+
+	// We should not be here.
+	nng_log_err("NUTS", "Unknown scheme");
 	abort();
 }
 
@@ -208,7 +349,7 @@ married(nng_pipe p, nng_pipe_ev ev, void *arg)
 	nng_mtx_unlock(notice->mx);
 }
 
-int
+nng_err
 nuts_marry(nng_socket s1, nng_socket s2)
 {
 	return (nuts_marry_ex(s1, s2, NULL, NULL, NULL));
@@ -240,13 +381,13 @@ replace_port_zero(const char *addr, char *buf, int port)
 	buf[j] = '\0';
 }
 
-int
+nng_err
 nuts_marry_ex(
     nng_socket s1, nng_socket s2, const char *url, nng_pipe *p1, nng_pipe *p2)
 {
 	struct marriage_notice note;
 	nng_time               timeout;
-	int                    rv;
+	nng_err                rv;
 	char                   addr[64];
 	nng_listener           l;
 	int                    port;
@@ -297,7 +438,7 @@ nuts_marry_ex(
 			}
 		} else if (rv == NNG_ENOTSUP) {
 			url = "tcp://127.0.0.1:0";
-			rv  = 0;
+			rv  = NNG_OK;
 		} else {
 			return (rv);
 		}
@@ -311,7 +452,7 @@ nuts_marry_ex(
 	if ((strstr(url, ":0") != NULL) &&
 	    // If a TCP port of zero was selected, let's ask for the actual
 	    // port bound.
-	    (nng_listener_get_int(l, NNG_OPT_TCP_BOUND_PORT, &port) == 0) &&
+	    (nng_listener_get_int(l, NNG_OPT_BOUND_PORT, &port) == 0) &&
 	    (port > 0)) {
 		replace_port_zero(url, addr, port);
 		url = addr;

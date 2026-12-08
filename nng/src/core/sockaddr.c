@@ -7,8 +7,7 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include "core/nng_impl.h"
-#include "nng/nng.h"
+#include "defs.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -25,17 +24,27 @@ str_sa_inet(const nng_sockaddr_in *sa, char *buf, size_t bufsz)
 {
 	uint8_t *a_bytes = (uint8_t *) &sa->sa_addr;
 	uint8_t *p_bytes = (uint8_t *) &sa->sa_port;
+	char     ipbuf[46];
 
-	snprintf(buf, bufsz, "%u.%u.%u.%u:%u", a_bytes[0], a_bytes[1],
-	    a_bytes[2], a_bytes[3],
+	snprintf(buf, bufsz, "%s:%u",
+	    nni_inet_ntop(NNG_AF_INET, a_bytes, ipbuf),
 	    (((uint16_t) p_bytes[0]) << 8) + p_bytes[1]);
 	return (buf);
 }
 
-// emit an IPv6 address in "short form"
-static char *
-nni_inet_ntop(const uint8_t addr[16], char buf[46])
+// emit an IP address, only NNG_AF_INET and NNG_AF_INET6 explicitly are
+// supported.  (NO support for NNG_AF_UNSPEC.)
+char *
+nni_inet_ntop(enum nng_sockaddr_family af, const uint8_t *addr, char *buf)
 {
+	if (af == NNG_AF_INET) {
+		snprintf(buf, 46, "%u.%u.%u.%u", addr[0], addr[1], addr[2],
+		    addr[3]);
+		return (buf);
+	}
+	if (af != NNG_AF_INET6) {
+		return (NULL);
+	}
 
 	const uint8_t v4map[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
 
@@ -87,7 +96,7 @@ nni_inet_ntop(const uint8_t addr[16], char buf[46])
 			idx += 2;
 			sep = false;
 		} else if (i < maxoff || i >= maxoff + maxcnt) {
-			// this takes at most six bytes -- four hax digits a
+			// this takes at most six bytes -- four hex digits a
 			// colon, and a null
 			NNI_ASSERT(idx <= 40);
 			snprintf(buf + idx, 6, sep ? ":%x" : "%x",
@@ -107,11 +116,12 @@ str_sa_inet6(const nng_sockaddr_in6 *sa, char *buf, size_t bufsz)
 
 	if (sa->sa_scope) {
 		snprintf(buf, bufsz, "[%s%%%u]:%u",
-		    nni_inet_ntop(sa->sa_addr, istr), sa->sa_scope,
+		    nni_inet_ntop(NNG_AF_INET6, sa->sa_addr, istr),
+		    sa->sa_scope,
 		    (((uint16_t) (p_bytes[0])) << 8) + p_bytes[1]);
 	} else {
 		snprintf(buf, bufsz, "[%s]:%u",
-		    nni_inet_ntop(sa->sa_addr, istr),
+		    nni_inet_ntop(NNG_AF_INET6, sa->sa_addr, istr),
 		    (((uint16_t) (p_bytes[0])) << 8) + p_bytes[1]);
 	}
 	return (buf);
@@ -133,15 +143,6 @@ str_sa_abstract(const nng_sockaddr_abstract *sa, char *buf, size_t bufsz)
 	return (buf);
 }
 
-static const char *
-str_sa_zt(const nng_sockaddr_zt *sa, char *buf, size_t bufsz)
-{
-	snprintf(buf, bufsz, "ZT[%llx:%llx:%u]",
-	    (unsigned long long) sa->sa_nodeid,
-	    (unsigned long long) sa->sa_nwid, sa->sa_port);
-	return (buf);
-}
-
 const char *
 nng_str_sockaddr(const nng_sockaddr *sa, char *buf, size_t bufsz)
 {
@@ -156,10 +157,103 @@ nng_str_sockaddr(const nng_sockaddr *sa, char *buf, size_t bufsz)
 		return (str_sa_ipc(&sa->s_ipc, buf, bufsz));
 	case NNG_AF_ABSTRACT:
 		return (str_sa_abstract(&sa->s_abstract, buf, bufsz));
-	case NNG_AF_ZT:
-		return (str_sa_zt(&sa->s_zt, buf, bufsz));
 	case NNG_AF_UNSPEC:
 	default:
 		return ("unknown");
 	}
+}
+
+uint32_t
+nng_sockaddr_port(const nng_sockaddr *sa)
+{
+	uint16_t port16;
+	switch (sa->s_family) {
+	case NNG_AF_INET:
+		NNI_GET16(&sa->s_in.sa_port, port16);
+		return (port16);
+	case NNG_AF_INET6:
+		NNI_GET16(&sa->s_in6.sa_port, port16);
+		return (port16);
+	default:
+		return (0);
+	}
+}
+
+bool
+nng_sockaddr_equal(const nng_sockaddr *sa1, const nng_sockaddr *sa2)
+{
+	if (sa1->s_family != sa2->s_family) {
+		return false;
+	}
+	switch (sa1->s_family) {
+	case NNG_AF_INET:
+		return ((sa1->s_in.sa_addr == sa2->s_in.sa_addr) &&
+		    (sa1->s_in.sa_port == sa2->s_in.sa_port));
+	case NNG_AF_INET6:
+		return (
+		    memcmp(&sa1->s_in6, &sa2->s_in6, sizeof(sa1->s_in6)) == 0);
+	case NNG_AF_INPROC:
+		return (
+		    strcmp(sa1->s_inproc.sa_name, sa2->s_inproc.sa_name) == 0);
+	case NNG_AF_IPC:
+		return (strcmp(sa1->s_ipc.sa_path, sa2->s_ipc.sa_path) == 0);
+	case NNG_AF_ABSTRACT:
+		return (strcmp((char *) sa1->s_abstract.sa_name,
+		            (char *) sa2->s_abstract.sa_name) == 0);
+	default:
+		return (false);
+	}
+}
+
+// generate a quick non-zero 64-bit value for the sockaddr.
+// This should usually be unique, but collisions are possible.
+// The resulting hash is not portable and should not be used for
+// anything except ephemeral uses (e.g. as an index into a id map.)
+uint64_t
+nng_sockaddr_hash(const nng_sockaddr *sa)
+{
+	uint64_t       val1, val2;
+	size_t         len;
+	const uint8_t *ptr;
+
+	switch (sa->s_family) {
+	case NNG_AF_INET:
+		return (
+		    ((uint64_t) (sa->s_in.sa_addr) << 16) + sa->s_in.sa_port);
+	case NNG_AF_INET6:
+		memcpy(&val1, sa->s_in6.sa_addr, sizeof(val1));
+		memcpy(&val2, sa->s_in6.sa_addr + sizeof(val1), sizeof(val2));
+		// the high order bit is set to ensure it cannot be zero
+		return ((1ULL << 63) | (val1 ^ val2 ^ sa->s_in6.sa_port));
+	case NNG_AF_IPC:
+		len = strlen(sa->s_ipc.sa_path);
+		ptr = (const uint8_t *) sa->s_ipc.sa_path;
+		break;
+	case NNG_AF_INPROC:
+		len = strlen(sa->s_inproc.sa_name);
+		ptr = (const uint8_t *) sa->s_inproc.sa_name;
+		break;
+	case NNG_AF_ABSTRACT:
+		len = strlen((const char *) sa->s_abstract.sa_name);
+		ptr = (const uint8_t *) sa->s_abstract.sa_name;
+		break;
+	default:
+		// should never happen!
+		return (sa->s_family);
+	}
+
+	// sort of a string based hash done 64-bits at time.
+	val1 = 0;
+	while (len >= sizeof(val2)) {
+		memcpy(&val2, ptr, sizeof(val2));
+		val1 ^= val2;
+		len -= sizeof(val2);
+		ptr += sizeof(val2);
+	}
+	if (len > 0) {
+		val2 = 0;
+		memcpy(&val2, ptr, len);
+		val1 ^= val2;
+	}
+	return ((1ULL << 63) | val1);
 }

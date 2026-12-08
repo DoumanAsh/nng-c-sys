@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 // Copyright 2019 Nathan Kent <nate@nkent.net>
 //
@@ -9,11 +9,16 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <stdbool.h>
 #include <string.h>
 
-#include "core/nng_impl.h"
-#include "nng/protocol/pubsub0/sub.h"
+#include "../../../core/aio.h"
+#include "../../../core/defs.h"
+#include "../../../core/lmq.h"
+#include "../../../core/message.h"
+#include "../../../core/pipe.h"
+#include "../../../core/pollable.h"
+#include "../../../core/protocol.h"
+#include "../../../core/socket.h"
 
 // Subscriber protocol.  The SUB protocol receives messages sent to
 // it from publishers, and filters out those it is not interested in,
@@ -67,6 +72,15 @@ struct sub0_sock {
 	size_t       recv_buf_len;
 	bool         prefer_new;
 	nni_mtx      lk;
+
+#ifdef NNG_ENABLE_STATS
+	nni_stat_item stat_rx_direct;
+	nni_stat_item stat_rx_discard;
+	nni_stat_item stat_rx_queued;
+	nni_stat_item stat_rx_nomatch;
+	nni_stat_item stat_rx_bufsz;
+	nni_stat_item stat_subs;
+#endif
 };
 
 // sub0_pipe is our per-pipe protocol private structure.
@@ -77,7 +91,7 @@ struct sub0_pipe {
 };
 
 static void
-sub0_ctx_cancel(nng_aio *aio, void *arg, int rv)
+sub0_ctx_cancel(nng_aio *aio, void *arg, nng_err rv)
 {
 	sub0_ctx  *ctx  = arg;
 	sub0_sock *sock = ctx->sock;
@@ -96,18 +110,12 @@ sub0_ctx_recv(void *arg, nni_aio *aio)
 	sub0_sock *sock = ctx->sock;
 	nni_msg   *msg;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
-
 	nni_mtx_lock(&sock->lk);
 
 again:
 	if (nni_lmq_empty(&ctx->lmq)) {
-		int rv;
-		if ((rv = nni_aio_schedule(aio, sub0_ctx_cancel, ctx)) != 0) {
+		if (!nni_aio_start(aio, sub0_ctx_cancel, ctx)) {
 			nni_mtx_unlock(&sock->lk);
-			nni_aio_finish_error(aio, rv);
 			return;
 		}
 		nni_list_append(&ctx->recv_queue, aio);
@@ -123,18 +131,15 @@ again:
 	if ((msg = nni_msg_unique(msg)) == NULL) {
 		goto again;
 	}
-	nni_aio_set_msg(aio, msg);
 	nni_mtx_unlock(&sock->lk);
-	nni_aio_finish(aio, 0, nni_msg_len(msg));
+	nni_aio_finish_msg(aio, msg);
 }
 
 static void
 sub0_ctx_send(void *arg, nni_aio *aio)
 {
 	NNI_ARG_UNUSED(arg);
-	if (nni_aio_begin(aio) == 0) {
-		nni_aio_finish_error(aio, NNG_ENOTSUP);
-	}
+	nni_aio_finish_error(aio, NNG_ENOTSUP);
 }
 
 static void
@@ -164,6 +169,11 @@ sub0_ctx_fini(void *arg)
 	nni_mtx_lock(&sock->lk);
 	nni_list_remove(&sock->contexts, ctx);
 	sock->num_contexts--;
+#ifdef NNG_ENABLE_STATS
+	NNI_LIST_FOREACH (&ctx->topics, topic) {
+		nni_stat_dec(&sock->stat_subs, 1);
+	}
+#endif
 	nni_mtx_unlock(&sock->lk);
 
 	while ((topic = nni_list_first(&ctx->topics)) != 0) {
@@ -211,11 +221,11 @@ sub0_sock_fini(void *arg)
 }
 
 static void
-sub0_sock_init(void *arg, nni_sock *unused)
+sub0_sock_init(void *arg, nni_sock *ns)
 {
 	sub0_sock *sock = arg;
 
-	NNI_ARG_UNUSED(unused);
+	NNI_ARG_UNUSED(ns);
 
 	NNI_LIST_INIT(&sock->contexts, sub0_ctx, node);
 	nni_mtx_init(&sock->lk);
@@ -224,6 +234,67 @@ sub0_sock_init(void *arg, nni_sock *unused)
 	nni_pollable_init(&sock->readable);
 
 	sub0_ctx_init(&sock->master, sock);
+
+#ifdef NNG_ENABLE_STATS
+	static const nni_stat_info rx_direct_info = {
+		.si_name = "rx_direct",
+		.si_desc = "messages received without queueing (per context)",
+		.si_type = NNG_STAT_COUNTER,
+		.si_unit = NNG_UNIT_MESSAGES,
+		.si_lock = true,
+	};
+	static const nni_stat_info rx_discard_info = {
+		.si_name = "rx_discard",
+		.si_desc = "messages dropped (queue full, per context)",
+		.si_type = NNG_STAT_COUNTER,
+		.si_unit = NNG_UNIT_MESSAGES,
+		.si_lock = true,
+	};
+	static const nni_stat_info rx_queued_info = {
+		.si_name = "rx_queued",
+		.si_desc = "messages queued (per context)",
+		.si_type = NNG_STAT_COUNTER,
+		.si_unit = NNG_UNIT_MESSAGES,
+		.si_lock = true,
+	};
+	static const nni_stat_info rx_nomatch_info = {
+		.si_name = "rx_nomatch",
+		.si_desc = "messages dropped (no matching subscription)",
+		.si_type = NNG_STAT_COUNTER,
+		.si_unit = NNG_UNIT_MESSAGES,
+		.si_lock = true,
+	};
+	static const nni_stat_info rx_bufsz_info = {
+		.si_name = "rx_buf_size",
+		.si_desc = "socket buffer size for queued messages",
+		.si_type = NNG_STAT_LEVEL,
+		.si_unit = NNG_UNIT_MESSAGES,
+		.si_lock = true,
+	};
+	static const nni_stat_info subs_info = {
+		.si_name = "subscriptions",
+		.si_desc = "total number of subscriptions",
+		.si_type = NNG_STAT_LEVEL,
+		.si_unit = NNG_UNIT_NONE,
+		.si_lock = true,
+	};
+
+	nni_stat_init_lock(&sock->stat_rx_direct, &rx_direct_info, &sock->lk);
+	nni_stat_init_lock(
+	    &sock->stat_rx_discard, &rx_discard_info, &sock->lk);
+	nni_stat_init_lock(&sock->stat_rx_queued, &rx_queued_info, &sock->lk);
+	nni_stat_init_lock(
+	    &sock->stat_rx_nomatch, &rx_nomatch_info, &sock->lk);
+	nni_stat_init_lock(&sock->stat_rx_bufsz, &rx_bufsz_info, &sock->lk);
+	nni_stat_init_lock(&sock->stat_subs, &subs_info, &sock->lk);
+	nni_sock_add_stat(ns, &sock->stat_rx_direct);
+	nni_sock_add_stat(ns, &sock->stat_rx_discard);
+	nni_sock_add_stat(ns, &sock->stat_rx_queued);
+	nni_sock_add_stat(ns, &sock->stat_rx_nomatch);
+	nni_sock_add_stat(ns, &sock->stat_rx_bufsz);
+	nni_sock_add_stat(ns, &sock->stat_subs);
+	nni_stat_set_value(&sock->stat_rx_bufsz, sock->recv_buf_len);
+#endif
 }
 
 static void
@@ -324,7 +395,7 @@ sub0_recv_cb(void *arg)
 	nni_msg            *dup_msg;
 	nni_aio_completions finish;
 
-	if (nni_aio_result(&p->aio_recv) != 0) {
+	if (nni_aio_result(&p->aio_recv) != NNG_OK) {
 		nni_pipe_close(p->pipe);
 		return;
 	}
@@ -340,16 +411,25 @@ sub0_recv_cb(void *arg)
 	dup_msg = NULL;
 
 	nni_mtx_lock(&sock->lk);
+#ifdef NNG_ENABLE_STATS
+	bool matched = false;
+#endif
 	// Go through all contexts.  We will try to send up.
 	NNI_LIST_FOREACH (&sock->contexts, ctx) {
 		bool queued = false;
 
-		if (nni_lmq_full(&ctx->lmq) && !ctx->prefer_new) {
-			// Cannot deliver here, as receive buffer is full.
+		if (!sub0_matches(ctx, body, len)) {
 			continue;
 		}
+#ifdef NNG_ENABLE_STATS
+		matched = true;
+#endif
 
-		if (!sub0_matches(ctx, body, len)) {
+		if (nni_lmq_full(&ctx->lmq) && !ctx->prefer_new) {
+			// Cannot deliver here, as receive buffer is full.
+#ifdef NNG_ENABLE_STATS
+			nni_stat_inc(&sock->stat_rx_discard, 1);
+#endif
 			continue;
 		}
 
@@ -370,10 +450,12 @@ sub0_recv_cb(void *arg)
 		if (!nni_list_empty(&ctx->recv_queue)) {
 			aio = nni_list_first(&ctx->recv_queue);
 			nni_list_remove(&ctx->recv_queue, aio);
-			nni_aio_set_msg(aio, dup_msg);
 
 			// Save for synchronous completion
-			nni_aio_completions_add(&finish, aio, 0, len);
+			nni_aio_completions_add_msg(&finish, aio, dup_msg);
+#ifdef NNG_ENABLE_STATS
+			nni_stat_inc(&sock->stat_rx_direct, 1);
+#endif
 		} else if (nni_lmq_full(&ctx->lmq)) {
 			// Make space for the new message.
 			nni_msg *old;
@@ -382,15 +464,27 @@ sub0_recv_cb(void *arg)
 
 			(void) nni_lmq_put(&ctx->lmq, dup_msg);
 			queued = true;
+#ifdef NNG_ENABLE_STATS
+			nni_stat_inc(&sock->stat_rx_discard, 1);
+			nni_stat_inc(&sock->stat_rx_queued, 1);
+#endif
 
 		} else {
 			(void) nni_lmq_put(&ctx->lmq, dup_msg);
 			queued = true;
+#ifdef NNG_ENABLE_STATS
+			nni_stat_inc(&sock->stat_rx_queued, 1);
+#endif
 		}
 		if (queued && ctx == &sock->master) {
 			nni_pollable_raise(&sock->readable);
 		}
 	}
+#ifdef NNG_ENABLE_STATS
+	if (!matched) {
+		nni_stat_inc(&sock->stat_rx_nomatch, 1);
+	}
+#endif
 	nni_mtx_unlock(&sock->lk);
 
 	// NB: This is slightly less efficient in that we may have
@@ -409,7 +503,7 @@ sub0_recv_cb(void *arg)
 	nni_pipe_recv(p->pipe, &p->aio_recv);
 }
 
-static int
+static nng_err
 sub0_ctx_get_recv_buf_len(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	sub0_ctx  *ctx  = arg;
@@ -422,15 +516,15 @@ sub0_ctx_get_recv_buf_len(void *arg, void *buf, size_t *szp, nni_type t)
 	return (nni_copyout_int(val, buf, szp, t));
 }
 
-static int
+static nng_err
 sub0_ctx_set_recv_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	sub0_ctx  *ctx  = arg;
 	sub0_sock *sock = ctx->sock;
 	int        val;
-	int        rv;
+	nng_err    rv;
 
-	if ((rv = nni_copyin_int(&val, buf, sz, 1, 8192, t)) != 0) {
+	if ((rv = nni_copyin_int(&val, buf, sz, 1, 8192, t)) != NNG_OK) {
 		return (rv);
 	}
 	nni_mtx_lock(&sock->lk);
@@ -443,9 +537,12 @@ sub0_ctx_set_recv_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 	// any new contexts. (Previously constructed contexts are unaffected.)
 	if (&sock->master == ctx) {
 		sock->recv_buf_len = (size_t) val;
+#ifdef NNG_ENABLE_STATS
+		nni_stat_set_value(&sock->stat_rx_bufsz, sock->recv_buf_len);
+#endif
 	}
 	nni_mtx_unlock(&sock->lk);
-	return (0);
+	return (NNG_OK);
 }
 
 // For now, we maintain subscriptions on a sorted linked list.  As we do not
@@ -453,14 +550,12 @@ sub0_ctx_set_recv_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 // really O(n), we think this is acceptable.  In the future we might decide
 // to replace this with a patricia trie, like old nanomsg had.
 
-static int
-sub0_ctx_subscribe(void *arg, const void *buf, size_t sz, nni_type t)
+static nng_err
+sub0_ctx_subscribe(sub0_ctx *ctx, const void *buf, size_t sz)
 {
-	sub0_ctx   *ctx  = arg;
 	sub0_sock  *sock = ctx->sock;
 	sub0_topic *topic;
 	sub0_topic *new_topic;
-	NNI_ARG_UNUSED(t);
 
 	nni_mtx_lock(&sock->lk);
 	NNI_LIST_FOREACH (&ctx->topics, topic) {
@@ -470,7 +565,7 @@ sub0_ctx_subscribe(void *arg, const void *buf, size_t sz, nni_type t)
 		if (memcmp(topic->buf, buf, sz) == 0) {
 			// Already have it.
 			nni_mtx_unlock(&sock->lk);
-			return (0);
+			return (NNG_OK);
 		}
 	}
 	if ((new_topic = NNI_ALLOC_STRUCT(new_topic)) == NULL) {
@@ -487,18 +582,19 @@ sub0_ctx_subscribe(void *arg, const void *buf, size_t sz, nni_type t)
 	}
 	new_topic->len = sz;
 	nni_list_append(&ctx->topics, new_topic);
+#ifdef NNG_ENABLE_STATS
+	nni_stat_inc(&sock->stat_subs, 1);
+#endif
 	nni_mtx_unlock(&sock->lk);
-	return (0);
+	return (NNG_OK);
 }
 
-static int
-sub0_ctx_unsubscribe(void *arg, const void *buf, size_t sz, nni_type t)
+static nng_err
+sub0_ctx_unsubscribe(sub0_ctx *ctx, const void *buf, size_t sz)
 {
-	sub0_ctx   *ctx  = arg;
 	sub0_sock  *sock = ctx->sock;
 	sub0_topic *topic;
 	size_t      len;
-	NNI_ARG_UNUSED(t);
 
 	nni_mtx_lock(&sock->lk);
 	NNI_LIST_FOREACH (&ctx->topics, topic) {
@@ -515,6 +611,9 @@ sub0_ctx_unsubscribe(void *arg, const void *buf, size_t sz, nni_type t)
 		return (NNG_ENOENT);
 	}
 	nni_list_remove(&ctx->topics, topic);
+#ifdef NNG_ENABLE_STATS
+	nni_stat_dec(&sock->stat_subs, 1);
+#endif
 
 	// Now we need to make sure that any messages that are waiting still
 	// match the subscription.  We basically just run through the queue
@@ -534,10 +633,10 @@ sub0_ctx_unsubscribe(void *arg, const void *buf, size_t sz, nni_type t)
 
 	nni_free(topic->buf, topic->len);
 	NNI_FREE_STRUCT(topic);
-	return (0);
+	return (NNG_OK);
 }
 
-static int
+static nng_err
 sub0_ctx_get_prefer_new(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	sub0_ctx  *ctx  = arg;
@@ -551,15 +650,15 @@ sub0_ctx_get_prefer_new(void *arg, void *buf, size_t *szp, nni_type t)
 	return (nni_copyout_bool(val, buf, szp, t));
 }
 
-static int
+static nng_err
 sub0_ctx_set_prefer_new(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	sub0_ctx  *ctx  = arg;
 	sub0_sock *sock = ctx->sock;
 	bool       val;
-	int        rv;
+	nng_err    rv;
 
-	if ((rv = nni_copyin_bool(&val, buf, sz, t)) != 0) {
+	if ((rv = nni_copyin_bool(&val, buf, sz, t)) != NNG_OK) {
 		return (rv);
 	}
 
@@ -570,7 +669,7 @@ sub0_ctx_set_prefer_new(void *arg, const void *buf, size_t sz, nni_type t)
 	}
 	nni_mtx_unlock(&sock->lk);
 
-	return (0);
+	return (NNG_OK);
 }
 
 static nni_option sub0_ctx_options[] = {
@@ -578,14 +677,6 @@ static nni_option sub0_ctx_options[] = {
 	    .o_name = NNG_OPT_RECVBUF,
 	    .o_get  = sub0_ctx_get_recv_buf_len,
 	    .o_set  = sub0_ctx_set_recv_buf_len,
-	},
-	{
-	    .o_name = NNG_OPT_SUB_SUBSCRIBE,
-	    .o_set  = sub0_ctx_subscribe,
-	},
-	{
-	    .o_name = NNG_OPT_SUB_UNSUBSCRIBE,
-	    .o_set  = sub0_ctx_unsubscribe,
 	},
 	{
 	    .o_name = NNG_OPT_SUB_PREFNEW,
@@ -601,9 +692,7 @@ static void
 sub0_sock_send(void *arg, nni_aio *aio)
 {
 	NNI_ARG_UNUSED(arg);
-	if (nni_aio_begin(aio) == 0) {
-		nni_aio_finish_error(aio, NNG_ENOTSUP);
-	}
+	nni_aio_finish_error(aio, NNG_ENOTSUP);
 }
 
 static void
@@ -614,55 +703,36 @@ sub0_sock_recv(void *arg, nni_aio *aio)
 	sub0_ctx_recv(&sock->master, aio);
 }
 
-static int
-sub0_sock_get_recv_fd(void *arg, void *buf, size_t *szp, nni_opt_type t)
+static nng_err
+sub0_sock_get_recv_fd(void *arg, int *fdp)
 {
 	sub0_sock *sock = arg;
-	int        rv;
-	int        fd;
 
-	if ((rv = nni_pollable_getfd(&sock->readable, &fd)) != 0) {
-		return (rv);
-	}
-	return (nni_copyout_int(fd, buf, szp, t));
+	return (nni_pollable_getfd(&sock->readable, fdp));
 }
 
-static int
+static nng_err
 sub0_sock_get_recv_buf_len(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	sub0_sock *sock = arg;
 	return (sub0_ctx_get_recv_buf_len(&sock->master, buf, szp, t));
 }
 
-static int
+static nng_err
 sub0_sock_set_recv_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	sub0_sock *sock = arg;
 	return (sub0_ctx_set_recv_buf_len(&sock->master, buf, sz, t));
 }
 
-static int
-sub0_sock_subscribe(void *arg, const void *buf, size_t sz, nni_type t)
-{
-	sub0_sock *sock = arg;
-	return (sub0_ctx_subscribe(&sock->master, buf, sz, t));
-}
-
-static int
-sub0_sock_unsubscribe(void *arg, const void *buf, size_t sz, nni_type t)
-{
-	sub0_sock *sock = arg;
-	return (sub0_ctx_unsubscribe(&sock->master, buf, sz, t));
-}
-
-static int
+static nng_err
 sub0_sock_get_prefer_new(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	sub0_sock *sock = arg;
 	return (sub0_ctx_get_prefer_new(&sock->master, buf, szp, t));
 }
 
-static int
+static nng_err
 sub0_sock_set_prefer_new(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	sub0_sock *sock = arg;
@@ -691,18 +761,6 @@ static nni_proto_ctx_ops sub0_ctx_ops = {
 
 static nni_option sub0_sock_options[] = {
 	{
-	    .o_name = NNG_OPT_SUB_SUBSCRIBE,
-	    .o_set  = sub0_sock_subscribe,
-	},
-	{
-	    .o_name = NNG_OPT_SUB_UNSUBSCRIBE,
-	    .o_set  = sub0_sock_unsubscribe,
-	},
-	{
-	    .o_name = NNG_OPT_RECVFD,
-	    .o_get  = sub0_sock_get_recv_fd,
-	},
-	{
 	    .o_name = NNG_OPT_RECVBUF,
 	    .o_get  = sub0_sock_get_recv_buf_len,
 	    .o_set  = sub0_sock_set_recv_buf_len,
@@ -718,107 +776,19 @@ static nni_option sub0_sock_options[] = {
 	},
 };
 
-int
-nng_sub0_socket_subscribe(nng_socket id, const void *buf, size_t sz)
-{
-	int        rv;
-	nni_sock  *s;
-	sub0_sock *sock;
-
-	if (((rv = nni_init()) != 0) ||
-	    ((rv = nni_sock_find(&s, id.id)) != 0)) {
-		return (rv);
-	}
-	// validate the socket type
-	if (nni_sock_proto_ops(s)->sock_init != sub0_sock_init) {
-		nni_sock_rele(s);
-		return (NNG_ENOTSUP);
-	}
-	sock = nni_sock_proto_data(s);
-	rv   = sub0_ctx_subscribe(&sock->master, buf, sz, NNI_TYPE_OPAQUE);
-	nni_sock_rele(s);
-	return (rv);
-}
-
-int
-nng_sub0_socket_unsubscribe(nng_socket id, const void *buf, size_t sz)
-{
-	int        rv;
-	nni_sock  *s;
-	sub0_sock *sock;
-
-	if (((rv = nni_init()) != 0) ||
-	    ((rv = nni_sock_find(&s, id.id)) != 0)) {
-		return (rv);
-	}
-	// validate the socket type
-	if (nni_sock_proto_ops(s)->sock_init != sub0_sock_init) {
-		nni_sock_rele(s);
-		return (NNG_ENOTSUP);
-	}
-	sock = nni_sock_proto_data(s);
-	rv   = sub0_ctx_unsubscribe(&sock->master, buf, sz, NNI_TYPE_OPAQUE);
-	nni_sock_rele(s);
-	return (rv);
-}
-
-int
-nng_sub0_ctx_subscribe(nng_ctx id, const void *buf, size_t sz)
-{
-	int       rv;
-	nni_ctx  *c;
-	sub0_ctx *ctx;
-
-	if (((rv = nni_init()) != 0) ||
-	    ((rv = nni_ctx_find(&c, id.id, false)) != 0)) {
-		return (rv);
-	}
-	// validate the socket type
-	if (nni_ctx_proto_ops(c)->ctx_init != sub0_ctx_init) {
-		nni_ctx_rele(c);
-		return (NNG_ENOTSUP);
-	}
-	ctx = nni_ctx_proto_data(c);
-	rv  = sub0_ctx_subscribe(ctx, buf, sz, NNI_TYPE_OPAQUE);
-	nni_ctx_rele(c);
-	return (rv);
-}
-
-int
-nng_sub0_ctx_unsubscribe(nng_ctx id, const void *buf, size_t sz)
-{
-	int       rv;
-	nni_ctx  *c;
-	sub0_ctx *ctx;
-
-	if (((rv = nni_init()) != 0) ||
-	    ((rv = nni_ctx_find(&c, id.id, false)) != 0)) {
-		return (rv);
-	}
-	// validate the socket type
-	if (nni_ctx_proto_ops(c)->ctx_init != sub0_ctx_init) {
-		nni_ctx_rele(c);
-		return (NNG_ENOTSUP);
-	}
-	ctx = nni_ctx_proto_data(c);
-	rv  = sub0_ctx_unsubscribe(ctx, buf, sz, NNI_TYPE_OPAQUE);
-	nni_ctx_rele(c);
-	return (rv);
-}
-
 static nni_proto_sock_ops sub0_sock_ops = {
-	.sock_size    = sizeof(sub0_sock),
-	.sock_init    = sub0_sock_init,
-	.sock_fini    = sub0_sock_fini,
-	.sock_open    = sub0_sock_open,
-	.sock_close   = sub0_sock_close,
-	.sock_send    = sub0_sock_send,
-	.sock_recv    = sub0_sock_recv,
-	.sock_options = sub0_sock_options,
+	.sock_size         = sizeof(sub0_sock),
+	.sock_init         = sub0_sock_init,
+	.sock_fini         = sub0_sock_fini,
+	.sock_open         = sub0_sock_open,
+	.sock_close        = sub0_sock_close,
+	.sock_send         = sub0_sock_send,
+	.sock_recv         = sub0_sock_recv,
+	.sock_recv_poll_fd = sub0_sock_get_recv_fd,
+	.sock_options      = sub0_sock_options,
 };
 
 static nni_proto sub0_proto = {
-	.proto_version  = NNI_PROTOCOL_VERSION,
 	.proto_self     = { NNI_PROTO_SUB_V0, "sub" },
 	.proto_peer     = { NNI_PROTO_PUB_V0, "pub" },
 	.proto_flags    = NNI_PROTO_FLAG_RCV,
@@ -831,4 +801,88 @@ int
 nng_sub0_open(nng_socket *sock)
 {
 	return (nni_proto_open(sock, &sub0_proto));
+}
+
+int
+nng_sub0_socket_subscribe(nng_socket id, const void *buf, size_t sz)
+{
+	int        rv;
+	nni_sock  *s;
+	sub0_sock *sock;
+
+	if ((rv = nni_sock_find(&s, id.id)) != 0) {
+		return (rv);
+	}
+	// validate the socket type
+	if (nni_sock_proto_ops(s)->sock_init != sub0_sock_init) {
+		nni_sock_rele(s);
+		return (NNG_ENOTSUP);
+	}
+	sock = nni_sock_proto_data(s);
+	rv   = sub0_ctx_subscribe(&sock->master, buf, sz);
+	nni_sock_rele(s);
+	return (rv);
+}
+
+int
+nng_sub0_socket_unsubscribe(nng_socket id, const void *buf, size_t sz)
+{
+	int        rv;
+	nni_sock  *s;
+	sub0_sock *sock;
+
+	if ((rv = nni_sock_find(&s, id.id)) != 0) {
+		return (rv);
+	}
+	// validate the socket type
+	if (nni_sock_proto_ops(s)->sock_init != sub0_sock_init) {
+		nni_sock_rele(s);
+		return (NNG_ENOTSUP);
+	}
+	sock = nni_sock_proto_data(s);
+	rv   = sub0_ctx_unsubscribe(&sock->master, buf, sz);
+	nni_sock_rele(s);
+	return (rv);
+}
+
+int
+nng_sub0_ctx_subscribe(nng_ctx id, const void *buf, size_t sz)
+{
+	int       rv;
+	nni_ctx  *c;
+	sub0_ctx *ctx;
+
+	if ((rv = nni_ctx_find(&c, id.id)) != 0) {
+		return (rv);
+	}
+	// validate the socket type
+	if (nni_ctx_proto_ops(c)->ctx_init != sub0_ctx_init) {
+		nni_ctx_rele(c);
+		return (NNG_ENOTSUP);
+	}
+	ctx = nni_ctx_proto_data(c);
+	rv  = sub0_ctx_subscribe(ctx, buf, sz);
+	nni_ctx_rele(c);
+	return (rv);
+}
+
+int
+nng_sub0_ctx_unsubscribe(nng_ctx id, const void *buf, size_t sz)
+{
+	int       rv;
+	nni_ctx  *c;
+	sub0_ctx *ctx;
+
+	if ((rv = nni_ctx_find(&c, id.id)) != 0) {
+		return (rv);
+	}
+	// validate the socket type
+	if (nni_ctx_proto_ops(c)->ctx_init != sub0_ctx_init) {
+		nni_ctx_rele(c);
+		return (NNG_ENOTSUP);
+	}
+	ctx = nni_ctx_proto_data(c);
+	rv  = sub0_ctx_unsubscribe(ctx, buf, sz);
+	nni_ctx_rele(c);
+	return (rv);
 }
