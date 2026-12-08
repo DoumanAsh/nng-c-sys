@@ -7,6 +7,24 @@
 # found online at https://opensource.org/licenses/MIT.
 #
 
+# Helper to pull the real location out of an imported target
+function(get_imported_location out_var target)
+  get_target_property(loc ${target} IMPORTED_LOCATION)
+  if(NOT loc OR loc STREQUAL "loc-NOTFOUND")
+    get_target_property(loc ${target} IMPORTED_LOCATION_RELEASE)
+  endif()
+  if(NOT loc OR loc STREQUAL "loc-NOTFOUND")
+    get_target_property(loc ${target} IMPORTED_LOCATION_RELWITHDEBINFO)
+  endif()
+  if(NOT loc OR loc STREQUAL "loc-NOTFOUND")
+    get_target_property(loc ${target} IMPORTED_LOCATION_DEBUG)
+  endif()
+  if(NOT loc OR loc STREQUAL "loc-NOTFOUND")
+    get_target_property(loc ${target} IMPORTED_LOCATION_MINSIZEREL)
+  endif()
+  set(${out_var} "${loc}" PARENT_SCOPE)
+endfunction()
+
 if (NNG_TLS_ENGINE STREQUAL "mbed")
     message(NOTICE "
         ************************************************************
@@ -35,10 +53,19 @@ if (NNG_TLS_ENGINE STREQUAL "mbed")
         else()
             nng_find_package(MbedTLS)
         endif()
+
+        get_imported_location(MBEDTLS_LIBRARY      MbedTLS::mbedtls)
+        get_imported_location(MBEDX509_LIBRARY     MbedTLS::mbedx509)
         if (TARGET MbedTLS::tfpsacrypto)
+            get_imported_location(MBEDCRYPTO_LIBRARY   MbedTLS::tfpsacrypto)
             nng_link_libraries_public(MbedTLS::mbedtls MbedTLS::tfpsacrypto MbedTLS::mbedx509)
         else()
+            get_imported_location(MBEDCRYPTO_LIBRARY   MbedTLS::mbedcrypto)
             nng_link_libraries_public(MbedTLS::mbedtls MbedTLS::mbedcrypto MbedTLS::mbedx509)
         endif()
+
+        set(MBEDTLS_LIBRARY      "${MBEDTLS_LIBRARY}"      CACHE FILEPATH "Path to libmbedtls" FORCE)
+        set(MBEDX509_LIBRARY     "${MBEDX509_LIBRARY}"     CACHE FILEPATH "Path to libmbedx509" FORCE)
+        set(MBEDCRYPTO_LIBRARY   "${MBEDCRYPTO_LIBRARY}"   CACHE FILEPATH "Path to libmbedcrypto" FORCE)
     endif()
 endif()

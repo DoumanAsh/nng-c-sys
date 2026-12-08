@@ -163,6 +163,46 @@ fn find_available_tls_engine() -> &'static str {
     }
 }
 
+fn extract_lib_info(target: &str, lib: &path::Path) -> bool {
+    let file_name = match lib.file_name().and_then(|name| name.to_str()) {
+        Some(file_name) => file_name,
+        None => {
+            println!("cargo:warning=Library '{}' is not file", lib.display());
+            return false;
+        }
+    };
+    let (mut lib_name, extension) = match file_name.split_once('.') {
+        Some((lib_name, extension)) => {
+            (lib_name, extension.split_once('.').map(|(ext, _)| ext).unwrap_or(extension))
+        },
+        None => {
+            println!("cargo:warning=Library '{}' is missing extension", lib.display());
+            return false;
+        }
+    };
+    let lib_kind = match extension {
+        "a" | "lib" => Some("static"),
+        "so" | "dll" | "dylib" | "bundle" => Some("dylib"),
+        _ => {
+            println!("cargo:warning=Unknown library '{file_name}' extension {extension}");
+            None
+        }
+    };
+
+    if let (Some(lib_kind), Some(lib_dir)) = (lib_kind, lib.parent()) {
+        if !target.contains("windows-msvc") {
+            if let Some(trimmed) = lib_name.strip_prefix("lib") {
+                lib_name = trimmed;
+            }
+        }
+        println!("cargo:rustc-link-lib={lib_kind}={lib_name}");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        true
+    } else {
+        false
+    }
+}
+
 fn build() {
     let target = env::var("TARGET").unwrap();
     let abs_include =
@@ -237,33 +277,24 @@ fn build() {
         config.define("NNG_TLS_ENGINE", find_available_tls_engine());
     }
 
-    println!("cargo:rustc-link-lib=static=nng");
     let dest = config.build();
     let cmake_cache = dest.join("build").join("CMakeCache.txt");
+    let mut link_mbed = false;
     match fs::File::open(&cmake_cache) {
         Ok(cache) => {
             let cache = io::BufReader::new(cache);
             for line in cache.lines() {
                 match line {
                     Ok(line) => if let Some((key, value)) = line.split_once('=') {
-                        //TODO: implement handling of mbetls lookup
                         match key {
                             "OPENSSL_CRYPTO_LIBRARY:FILEPATH" | "OPENSSL_SSL_LIBRARY:FILEPATH" => {
                                 let lib = path::Path::new(value);
-                                let lib_name = lib.file_stem().and_then(|name| name.to_str());
-                                let lib_kind = lib.extension().and_then(|ext| ext.to_str()).and_then(|ext| match ext {
-                                    "a" | "lib" => Some("static"),
-                                    "so" | "dll" | "dylib" | "bundle" => Some("dylib"),
-                                    _ => None
-                                });
-                                if let (Some(mut lib_name), Some(lib_kind), Some(lib_dir)) = (lib_name, lib_kind, lib.parent()) {
-                                    if !target.contains("windows-msvc") {
-                                        if let Some(trimmed) = lib_name.strip_prefix("lib") {
-                                            lib_name = trimmed;
-                                        }
-                                    }
-                                    println!("cargo:rustc-link-lib={lib_kind}={lib_name}");
-                                    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+                                extract_lib_info(&target, lib);
+                            },
+                            "MBEDCRYPTO_LIBRARY:FILEPATH" | "MBEDTLS_LIBRARY:FILEPATH" | "MBEDX509_LIBRARY:FILEPATH" => {
+                                let lib = path::Path::new(value);
+                                if extract_lib_info(&target, lib) {
+                                    link_mbed = true;
                                 }
                             },
                             _ => continue
@@ -280,8 +311,11 @@ fn build() {
         }
     }
 
-    #[cfg(windows)]
-    println!("cargo:rustc-link-lib=dylib=Advapi32");
+    println!("cargo:rustc-link-lib=static=nng");
+    if link_mbed {
+        #[cfg(windows)]
+        println!("cargo:rustc-link-lib=dylib=Advapi32");
+    }
     println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib").display());
     // On some 64bit Linux distributions the library directory is `lib64` instead of `lib`
     #[cfg(target_os = "linux")]
