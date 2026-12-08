@@ -28,11 +28,11 @@ build-bindgen = ["bindgen"]
 http = []
 # Enables Websocket transport code (this automatically enables http transport)
 websocket = ["http"]
-# Enables TLS
+# Enables TLS backed
 tls = []
-# Enables TLS but rely on automatic CMake discovery
-tls-no-vendored = ["tls"]
-# Enables TLS but rely on pkg-config to discover it
-tls-pkg-config = ["tls-no-vendored", "pkg-config"]
+# Enables preference for OpenSSL as TLS backend
+tls-openssl = ["tls"]
+# Enables preference for MbedTLS as TLS backend
+tls-mbedtls = ["tls"]
 # Enables statistics
 stats = []

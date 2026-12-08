@@ -298,7 +298,7 @@ pub union nng_sockaddr {
     pub s_storage: nng_sockaddr_storage,
 }
 pub mod nng_err {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_OK: Type = 0;
     pub const NNG_EINTR: Type = 1;
     pub const NNG_ENOMEM: Type = 2;
@@ -337,7 +337,7 @@ pub mod nng_err {
     use super::*;
 }
 pub mod nng_sockaddr_family {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_AF_UNSPEC: Type = 0;
     pub const NNG_AF_INPROC: Type = 1;
     pub const NNG_AF_IPC: Type = 2;
@@ -348,7 +348,7 @@ pub mod nng_sockaddr_family {
     use super::*;
 }
 pub mod nng_pipe_ev {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_PIPE_EV_NONE: Type = 0;
     pub const NNG_PIPE_EV_ADD_PRE: Type = 1;
     pub const NNG_PIPE_EV_ADD_POST: Type = 2;
@@ -358,7 +358,7 @@ pub mod nng_pipe_ev {
     use super::*;
 }
 pub mod nng_stat_type_enum {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_STAT_SCOPE: Type = 0;
     pub const NNG_STAT_LEVEL: Type = 1;
     pub const NNG_STAT_COUNTER: Type = 2;
@@ -369,7 +369,7 @@ pub mod nng_stat_type_enum {
     use super::*;
 }
 pub mod nng_unit_enum {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_UNIT_NONE: Type = 0;
     pub const NNG_UNIT_BYTES: Type = 1;
     pub const NNG_UNIT_MESSAGES: Type = 2;
@@ -379,7 +379,7 @@ pub mod nng_unit_enum {
     use super::*;
 }
 pub mod nng_log_level {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_LOG_NONE: Type = 0;
     pub const NNG_LOG_ERR: Type = 3;
     pub const NNG_LOG_WARN: Type = 4;
@@ -390,7 +390,7 @@ pub mod nng_log_level {
     use super::*;
 }
 pub mod nng_log_facility {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_LOG_USER: Type = 1;
     pub const NNG_LOG_DAEMON: Type = 3;
     pub const NNG_LOG_AUTH: Type = 10;
@@ -406,14 +406,14 @@ pub mod nng_log_facility {
     use super::*;
 }
 pub mod nng_tls_mode {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_TLS_MODE_CLIENT: Type = 0;
     pub const NNG_TLS_MODE_SERVER: Type = 1;
     #[allow(unused_imports)]
     use super::*;
 }
 pub mod nng_tls_auth_mode {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_TLS_AUTH_MODE_NONE: Type = 0;
     pub const NNG_TLS_AUTH_MODE_OPTIONAL: Type = 1;
     pub const NNG_TLS_AUTH_MODE_REQUIRED: Type = 2;
@@ -421,14 +421,14 @@ pub mod nng_tls_auth_mode {
     use super::*;
 }
 pub mod nng_tls_version {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_TLS_1_2: Type = 771;
     pub const NNG_TLS_1_3: Type = 772;
     #[allow(unused_imports)]
     use super::*;
 }
 pub mod nng_tls_group {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_TLS_GRP_SECP256R1: Type = 23;
     pub const NNG_TLS_GRP_SECP384R1: Type = 24;
     pub const NNG_TLS_GRP_SECP521R1: Type = 25;
@@ -446,7 +446,7 @@ pub mod nng_tls_group {
     use super::*;
 }
 pub mod nng_http_status {
-    pub type Type = core::ffi::c_uint;
+    pub type Type = core::ffi::c_int;
     pub const NNG_HTTP_STATUS_CONTINUE: Type = 100;
     pub const NNG_HTTP_STATUS_SWITCHING: Type = 101;
     pub const NNG_HTTP_STATUS_PROCESSING: Type = 102;

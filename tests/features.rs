@@ -15,7 +15,7 @@ fn should_verify_tls_feature_enabled() {
     #[cfg(not(feature = "tls"))]
     assert_eq!(result, "none");
     #[cfg(feature = "tls")]
-    assert_eq!(result, "mbed");
+    assert_ne!(result, "none");
 }
 
 #[test]

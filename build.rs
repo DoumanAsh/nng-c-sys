@@ -1,5 +1,6 @@
-use std::env;
-use std::path::PathBuf;
+use std::{fs, env};
+use std::io::{self, BufRead};
+use std::path::{self, PathBuf};
 use std::process::Command;
 
 const INCLUDE_PATH: &str = "nng/include";
@@ -119,7 +120,7 @@ pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
 #[cfg(not(feature = "build-bindgen"))]
 fn generate_lib() {}
 
-fn get_android_vars() -> Option<(PathBuf, &'static str)> {
+fn get_android_vars(target: &str) -> Option<(PathBuf, &'static str)> {
     if let Ok(android_ndk) = env::var("ANDROID_NDK_HOME") {
         let mut toolchain_file = PathBuf::new();
         toolchain_file.push(android_ndk);
@@ -127,8 +128,7 @@ fn get_android_vars() -> Option<(PathBuf, &'static str)> {
         toolchain_file.push("cmake");
         toolchain_file.push("android.toolchain.cmake");
 
-        let target = env::var("TARGET").unwrap();
-        let abi = match target.as_str() {
+        let abi = match target {
             "armv7-linux-androideabi" => "armeabi-v7a",
             "aarch64-linux-android" => "arm64-v8a",
             "i686-linux-android" => "x86",
@@ -153,39 +153,20 @@ fn set_cmake_define_if_present(config: &mut cmake::Config, name: &str) {
 }
 
 #[cfg(feature = "tls")]
-fn build_mbedtls(nng: &mut cmake::Config, is_ninja: bool) {
-    const MBEDTLS: &str = "mbedtls-3.6.7";
-    let mut config = cmake::Config::new(MBEDTLS);
-
-    if let Some((toolchain_file, abi)) = get_android_vars() {
-        config.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
-        config.define("ANDROID_ABI", abi);
-
-        set_cmake_define_if_present(&mut config, "ANDROID_PLATFORM");
-        set_cmake_define_if_present(&mut config, "ANDROID_STL");
-        set_cmake_define_if_present(&mut config, "ANDROID_ARM_MODE");
-        set_cmake_define_if_present(&mut config, "ANDROID_ARM_NEON");
+fn find_available_tls_engine() -> &'static str {
+    if env::var("OPENSSL_ROOT_DIR").is_ok() || cfg!(feature = "tls-openssl") {
+        "openssl"
+    } else if env::var("MBEDTLS_ROOT").is_ok() || cfg!(feature = "tls-mbedtls") {
+        "mbed"
+    } else {
+        panic!("Unable to find TLS");
     }
-
-    if is_ninja {
-        config.generator("Ninja");
-    }
-    config.define("ENABLE_PROGRAMS", "OFF");
-    config.define("ENABLE_TESTING", "OFF");
-
-    let dest = config.build();
-
-    nng.define("MBEDTLS_ROOT_DIR", &dest);
-
-    println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib").display());
-    // On some 64bit Linux distributions the library directory is `lib64` instead of `lib`
-    #[cfg(target_os = "linux")]
-    println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib64").display());
 }
 
 fn build() {
+    let target = env::var("TARGET").unwrap();
     let abs_include =
-        std::fs::canonicalize(INCLUDE_PATH).expect("To get absolute path to brotlie include");
+        std::fs::canonicalize(INCLUDE_PATH).expect("To get absolute path to nng include");
     let is_ninja = Command::new("ninja")
         .arg("--version")
         .status()
@@ -195,7 +176,7 @@ fn build() {
 
     let mut config = cmake::Config::new("nng");
 
-    if let Some((toolchain_file, abi)) = get_android_vars() {
+    if let Some((toolchain_file, abi)) = get_android_vars(&target) {
         config.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
         config.define("ANDROID_ABI", abi);
 
@@ -212,13 +193,12 @@ fn build() {
 
     //Static linking only
     config.define("BUILD_SHARED_LIBS", "OFF");
-    // Do not build the nng command line tools.
+    //Do not build the nng command line tools.
     config.define("NNG_TOOLS", "OFF");
     config.define("NNG_ENABLE_NNGCAT", "OFF");
 
     config.define("NNG_TESTS", "OFF");
-    //File descriptor is experimental transport so don't use it
-    //idk why it is ON by default
+    //BSD sockets are too much of niche
     config.define("NNG_TRANSPORT_FDC", "OFF");
     config.define("NNG_ENABLE_COVERAGE", "OFF");
 
@@ -252,31 +232,53 @@ fn build() {
     }
     #[cfg(feature = "tls")]
     {
-        let lib_prefix = if cfg!(feature = "tls-no-vendored") {
-            #[cfg(all(unix, feature = "tls-pkg-config"))] {
-                let result = pkg_config::probe_library("mbedtls").unwrap();
-                for link_path in result.link_paths {
-                    println!("cargo:rustc-link-search=native={}", link_path.display());
-                }
-            }
-            "dylib"
-        } else {
-            build_mbedtls(&mut config, is_ninja);
-            "static"
-        };
-
-        #[cfg(windows)]
-        println!("cargo:rustc-link-lib=dylib=Bcrypt");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedcrypto");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedtls");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedx509");
-
         config.define("NNG_TRANSPORT_TLS", "ON");
         config.define("NNG_ENABLE_TLS", "ON");
+        config.define("NNG_TLS_ENGINE", find_available_tls_engine());
     }
 
     println!("cargo:rustc-link-lib=static=nng");
     let dest = config.build();
+    let cmake_cache = dest.join("build").join("CMakeCache.txt");
+    match fs::File::open(&cmake_cache) {
+        Ok(cache) => {
+            let cache = io::BufReader::new(cache);
+            for line in cache.lines() {
+                match line {
+                    Ok(line) => if let Some((key, value)) = line.split_once('=') {
+                        //TODO: implement handling of mbetls lookup
+                        match key {
+                            "OPENSSL_CRYPTO_LIBRARY:FILEPATH" | "OPENSSL_SSL_LIBRARY:FILEPATH" => {
+                                let lib = path::Path::new(value);
+                                let lib_name = lib.file_stem().and_then(|name| name.to_str());
+                                let lib_kind = lib.extension().and_then(|ext| ext.to_str()).and_then(|ext| match ext {
+                                    "a" | "lib" => Some("static"),
+                                    "so" | "dll" | "dylib" | "bundle" => Some("dylib"),
+                                    _ => None
+                                });
+                                if let (Some(mut lib_name), Some(lib_kind), Some(lib_dir)) = (lib_name, lib_kind, lib.parent()) {
+                                    if !target.contains("windows-msvc") {
+                                        if let Some(trimmed) = lib_name.strip_prefix("lib") {
+                                            lib_name = trimmed;
+                                        }
+                                    }
+                                    println!("cargo:rustc-link-lib={lib_kind}={lib_name}");
+                                    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+                                }
+                            },
+                            _ => continue
+                        }
+                    },
+                    Err(error) => {
+                        println!("cargo:warning=CMakeCache.txt IO error: {error}");
+                    }
+                }
+            }
+        },
+        Err(error) => {
+            println!("cargo:warning=Unable to read CMakeCache.txt: {error}");
+        }
+    }
 
     #[cfg(windows)]
     println!("cargo:rustc-link-lib=dylib=Advapi32");
