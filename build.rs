@@ -29,49 +29,51 @@ fn generate_lib() {
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-pub const NNG_OPT_SOCKNAME: &[u8] = b\"socket-name\0\";
-pub const NNG_OPT_RAW: &[u8] = b\"raw\0\";
-pub const NNG_OPT_PROTO: &[u8] = b\"protocol\0\";
-pub const NNG_OPT_PROTONAME: &[u8] = b\"protocol-name\0\";
-pub const NNG_OPT_PEER: &[u8] = b\"peer\0\";
-pub const NNG_OPT_PEERNAME: &[u8] = b\"peer-name\0\";
-pub const NNG_OPT_RECVBUF: &[u8] = b\"recv-buffer\0\";
-pub const NNG_OPT_SENDBUF: &[u8] = b\"send-buffer\0\";
-pub const NNG_OPT_RECVFD: &[u8] = b\"recv-fd\0\";
-pub const NNG_OPT_SENDFD: &[u8] = b\"send-fd\0\";
-pub const NNG_OPT_RECVTIMEO: &[u8] = b\"recv-timeout\0\";
-pub const NNG_OPT_SENDTIMEO: &[u8] = b\"send-timeout\0\";
-pub const NNG_OPT_LOCADDR: &[u8] = b\"local-address\0\";
-pub const NNG_OPT_REMADDR: &[u8] = b\"remote-address\0\";
-pub const NNG_OPT_URL: &[u8] = b\"url\0\";
-pub const NNG_OPT_MAXTTL: &[u8] = b\"ttl-max\0\";
-pub const NNG_OPT_RECVMAXSZ: &[u8] = b\"recv-size-max\0\";
-pub const NNG_OPT_RECONNMINT: &[u8] = b\"reconnect-time-min\0\";
-pub const NNG_OPT_RECONNMAXT: &[u8] = b\"reconnect-time-max\0\";
-pub const NNG_OPT_PEER_GID: &[u8] = b\"ipc:peer-gid\0\";
-pub const NNG_OPT_PEER_PID: &[u8] = b\"ipc:peer-pid\0\";
-pub const NNG_OPT_PEER_UID: &[u8] = b\"ipc:peer-uid\0\";
-pub const NNG_OPT_PEER_ZONEID: &[u8] = b\"ipc:peer-zoneid\0\";
-
-pub const NNG_OPT_SUB_SUBSCRIBE: &[u8] = b\"sub:subscribe\0\";
-pub const NNG_OPT_SUB_UNSUBSCRIBE: &[u8] = b\"sub:unsubscribe\0\";
-pub const NNG_OPT_SUB_PREFNEW: &[u8] = b\"sub:prefnew\0\";
-
-pub const NNG_OPT_PAIR1_POLY: &[u8] = b\"pair1:polyamorous\0\";
-
-pub const NNG_OPT_REQ_RESENDTIME: &[u8] = b\"req:resend-time\0\";
-pub const NNG_OPT_REQ_RESENDTICK: &[u8] = b\"req:resend-tick\0\";
-
-pub const NNG_OPT_SURVEYOR_SURVEYTIME: &[u8] = b\"surveyor:survey-time\0\";
-
-pub const NNG_OPT_TLS_AUTH_MODE: &[u8] = b\"tls-authmode\0\";
-pub const NNG_OPT_TLS_CA_FILE: &[u8] = b\"tls-ca-file\0\";
-pub const NNG_OPT_TLS_CERT_KEY_FILE: &[u8] = b\"tls-cert-key-file\0\";
-pub const NNG_OPT_TLS_CONFIG: &[u8] = b\"tls-config\0\";
-pub const NNG_OPT_TLS_SERVER_NAME: &[u8] = b\"tls-server-name\0\";
-pub const NNG_OPT_TLS_VERIFIED: &[u8] = b\"tls-verified\0\";
-pub const NNG_OPT_TLS_PEER_CN: &[u8] = b\"tls-peer-cn\0\";
-pub const NNG_OPT_TLS_PEER_ALT_NAMES: &[u8] = b\"tls-peer-alt-names\0\";
+pub const NNG_OPT_RECVBUF: &[u8] = b\"recv-buffer\\0\";
+pub const NNG_OPT_SENDBUF: &[u8] = b\"send-buffer\\0\";
+pub const NNG_OPT_RECVTIMEO: &[u8] = b\"recv-timeout\\0\";
+pub const NNG_OPT_SENDTIMEO: &[u8] = b\"send-timeout\\0\";
+pub const NNG_OPT_MAXTTL: &[u8] = b\"ttl-max\\0\";
+pub const NNG_OPT_RECVMAXSZ: &[u8] = b\"recv-size-max\\0\";
+pub const NNG_OPT_RECONNMINT: &[u8] = b\"reconnect-time-min\\0\";
+pub const NNG_OPT_RECONNMAXT: &[u8] = b\"reconnect-time-max\\0\";
+pub const NNG_OPT_TLS_VERIFIED: &[u8] = b\"tls-verified\\0\";
+pub const NNG_OPT_TLS_PEER_CN: &[u8] = b\"tls-peer-cn\\0\";
+pub const NNG_OPT_TCP_NODELAY: &[u8] = b\"tcp-nodelay\\0\";
+pub const NNG_OPT_TCP_KEEPALIVE: &[u8] = b\"tcp-keepalive\\0\";
+pub const NNG_OPT_BOUND_PORT: &[u8] = b\"bound-port\\0\";
+pub const NNG_OPT_UDP_COPY_MAX: &[u8] = b\"udp:copy-max\\0\";
+pub const NNG_OPT_UDP_CONN_RETRY: &[u8] = b\"udp:conn-retry\\0\";
+pub const NNG_OPT_UDP_CONN_EXPIRE: &[u8] = b\"udp:conn-expire\\0\";
+pub const NNG_OPT_UDP_MAX_PEERS: &[u8] = b\"udp:max-peers\\0\";
+pub const NNG_OPT_DTLS_CONN_RATE: &[u8] = b\"dtls:conn-rate\\0\";
+pub const NNG_OPT_IPC_PERMISSIONS: &[u8] = b\"ipc:permissions\\0\";
+pub const NNG_OPT_IPC_OWNER: &[u8] = b\"ipc:owner\\0\";
+pub const NNG_OPT_IPC_GROUP: &[u8] = b\"ipc:group\\0\";
+pub const NNG_OPT_PEER_UID: &[u8] = b\"ipc:peer-uid\\0\";
+pub const NNG_OPT_PEER_GID: &[u8] = b\"ipc:peer-gid\\0\";
+pub const NNG_OPT_PEER_PID: &[u8] = b\"ipc:peer-pid\\0\";
+pub const NNG_OPT_PEER_ZONEID: &[u8] = b\"ipc:peer-zoneid\\0\";
+pub const NNG_OPT_WS_HEADER: &[u8] = b\"ws:header:\\0\";
+pub const NNG_OPT_WS_HEADER_NEXT: &[u8] = b\"ws:hdr-next\\0\";
+pub const NNG_OPT_WS_HEADER_RESET: &[u8] = b\"ws:hdr-reset\\0\";
+pub const NNG_OPT_WS_HEADER_KEY: &[u8] = b\"ws:hdr-key\\0\";
+pub const NNG_OPT_WS_HEADER_VALUE: &[u8] = b\"ws:hdr-val\\0\";
+pub const NNG_OPT_WS_REQUEST_URI: &[u8] = b\"ws:request-uri\\0\";
+pub const NNG_OPT_WS_TREE: &[u8] = b\"ws:tree\\0\";
+pub const NNG_OPT_WS_SENDMAXFRAME: &[u8] = b\"ws:txframe-max\\0\";
+pub const NNG_OPT_WS_RECVMAXFRAME: &[u8] = b\"ws:rxframe-max\\0\";
+pub const NNG_OPT_WS_PROTOCOL: &[u8] = b\"ws:protocol\\0\";
+pub const NNG_OPT_WS_FOLLOW_REDIRECTS: &[u8] = b\"ws:follow-redirects\\0\";
+pub const NNG_OPT_WS_SEND_TEXT: &[u8] = b\"ws:send-text\\0\";
+pub const NNG_OPT_WS_RECV_TEXT: &[u8] = b\"ws:recv-text\\0\";
+pub const NNG_OPT_SOCKET_FD: &[u8] = b\"socket:fd\\0\";
+pub const NNG_OPT_LISTEN_FD: &[u8] = b\"listen-fd\\0\";
+pub const NNG_OPT_PAIR1_POLY: &[u8] = b\"pair1:polyamorous\\0\";
+pub const NNG_OPT_SUB_PREFNEW: &[u8] = b\"sub:prefnew\\0\";
+pub const NNG_OPT_REQ_RESENDTIME: &[u8] = b\"req:resend-time\\0\";
+pub const NNG_OPT_REQ_RESENDTICK: &[u8] = b\"req:resend-tick\\0\";
+pub const NNG_OPT_SURVEYOR_SURVEYTIME: &[u8] = b\"surveyor:survey-time\\0\";
 
 pub const NNG_FLAG_ALLOC: core::ffi::c_int = 1;
 pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
@@ -83,30 +85,8 @@ pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
     let paths = [
         //main header
         "nng.h",
-        //protocols
-        "protocol/bus0/bus.h",
-        "protocol/pair0/pair.h",
-        "protocol/pair1/pair.h",
-        "protocol/pipeline0/pull.h",
-        "protocol/pipeline0/push.h",
-        "protocol/pubsub0/pub.h",
-        "protocol/pubsub0/sub.h",
-        "protocol/reqrep0/rep.h",
-        "protocol/reqrep0/req.h",
-        "protocol/survey0/respond.h",
-        "protocol/survey0/survey.h",
-        //transports
-        "transport/inproc/inproc.h",
-        "transport/ipc/ipc.h",
-        "transport/tcp/tcp.h",
-        "transport/tls/tls.h",
-        "transport/ws/websocket.h",
-        "supplemental/http/http.h",
-        "supplemental/tls/tls.h",
-        //Utils
-        "supplemental/util/platform.h",
-        //Experimental features
-        //"nng/transport/zerotier/zerotier.h",
+        //main header
+        "http.h",
     ];
 
     for path in paths {
@@ -230,8 +210,13 @@ fn build() {
         config.generator("Ninja");
     }
 
+    //Static linking only
+    config.define("BUILD_SHARED_LIBS", "OFF");
+    // Do not build the nng command line tools.
+    config.define("NNG_TOOLS", "OFF");
+    config.define("NNG_ENABLE_NNGCAT", "OFF");
+
     config.define("NNG_TESTS", "OFF");
-    config.define("NNG_ENABLE_COMPAT", "OFF");
     //File descriptor is experimental transport so don't use it
     //idk why it is ON by default
     config.define("NNG_TRANSPORT_FDC", "OFF");

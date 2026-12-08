@@ -1,6 +1,6 @@
 [package]
 name = "nng-c-sys"
-version = "1.12.4"
+version = "2.1.0"
 authors = ["Douman <douman@gmx.se>"]
 edition = "2018"
 keywords = ["nng", "nanomsg"]
