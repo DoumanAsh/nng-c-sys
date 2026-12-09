@@ -153,13 +153,13 @@ fn set_cmake_define_if_present(config: &mut cmake::Config, name: &str) {
 }
 
 #[cfg(feature = "tls")]
-fn find_available_tls_engine() -> &'static str {
+fn find_available_tls_engine() -> Option<&'static str> {
     if env::var("OPENSSL_ROOT_DIR").is_ok() || cfg!(feature = "tls-openssl") {
-        "openssl"
+        Some("openssl")
     } else if env::var("MBEDTLS_ROOT").is_ok() || cfg!(feature = "tls-mbedtls") {
-        "mbed"
+        Some("mbed")
     } else {
-        panic!("Unable to find TLS");
+        None
     }
 }
 
@@ -274,7 +274,9 @@ fn build() {
     {
         config.define("NNG_TRANSPORT_TLS", "ON");
         config.define("NNG_ENABLE_TLS", "ON");
-        config.define("NNG_TLS_ENGINE", find_available_tls_engine());
+        if let Some(engine) = find_available_tls_engine() {
+            config.define("NNG_TLS_ENGINE", engine);
+        }
     }
 
     let dest = config.build();
