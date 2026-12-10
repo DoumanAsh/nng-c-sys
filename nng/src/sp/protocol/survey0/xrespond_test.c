@@ -1,5 +1,5 @@
 //
-// Copyright 2020 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -7,28 +7,31 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <nuts.h>
+#include "../../../testing/nuts.h"
+
+#define RESPONDENT0_SELF 0x63
+#define RESPONDENT0_PEER 0x62
+#define RESPONDENT0_SELF_NAME "respondent"
+#define RESPONDENT0_PEER_NAME "surveyor"
 
 static void
 test_xresp_identity(void)
 {
-	nng_socket s;
-	int        p1, p2;
-	char *     n1;
-	char *     n2;
+	nng_socket  s;
+	uint16_t    p1, p2;
+	const char *n1;
+	const char *n2;
 
 	NUTS_PASS(nng_respondent0_open_raw(&s));
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PROTO, &p1));
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PEER, &p2));
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PROTONAME, &n1));
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PEERNAME, &n2));
+	NUTS_PASS(nng_socket_proto_id(s, &p1));
+	NUTS_PASS(nng_socket_peer_id(s, &p2));
+	NUTS_PASS(nng_socket_proto_name(s, &n1));
+	NUTS_PASS(nng_socket_peer_name(s, &n2));
 	NUTS_CLOSE(s);
-	NUTS_TRUE(p1 == NNG_RESPONDENT0_SELF);
-	NUTS_TRUE(p2 == NNG_RESPONDENT0_PEER);
-	NUTS_MATCH(n1, NNG_RESPONDENT0_SELF_NAME);
-	NUTS_MATCH(n2, NNG_RESPONDENT0_PEER_NAME);
-	nng_strfree(n1);
-	nng_strfree(n2);
+	NUTS_TRUE(p1 == RESPONDENT0_SELF);
+	NUTS_TRUE(p2 == RESPONDENT0_PEER);
+	NUTS_MATCH(n1, RESPONDENT0_SELF_NAME);
+	NUTS_MATCH(n2, RESPONDENT0_PEER_NAME);
 }
 
 static void
@@ -38,7 +41,7 @@ test_xresp_raw(void)
 	bool       b;
 
 	NUTS_PASS(nng_respondent0_open_raw(&s));
-	NUTS_PASS(nng_socket_get_bool(s, NNG_OPT_RAW, &b));
+	NUTS_PASS(nng_socket_raw(s, &b));
 	NUTS_TRUE(b);
 	NUTS_CLOSE(s);
 }
@@ -63,7 +66,7 @@ test_xresp_poll_writeable(void)
 
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
 	NUTS_PASS(nng_surveyor0_open(&surv));
-	NUTS_PASS(nng_socket_get_int(resp, NNG_OPT_SENDFD, &fd));
+	NUTS_PASS(nng_socket_get_send_poll_fd(resp, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// We are always writeable, even before connect.  This is so that
@@ -87,11 +90,11 @@ test_xresp_poll_readable(void)
 	int        fd;
 	nng_socket surv;
 	nng_socket resp;
-	nng_msg *  msg;
+	nng_msg   *msg;
 
 	NUTS_PASS(nng_surveyor0_open(&surv));
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
-	NUTS_PASS(nng_socket_get_int(resp, NNG_OPT_RECVFD, &fd));
+	NUTS_PASS(nng_socket_get_recv_poll_fd(resp, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// Not readable if not connected!
@@ -120,10 +123,10 @@ test_xresp_poll_readable(void)
 static void
 test_xresp_validate_peer(void)
 {
-	nng_socket s1, s2;
-	nng_stat * stats;
-	nng_stat * reject;
-	char *     addr;
+	nng_socket      s1, s2;
+	nng_stat       *stats;
+	const nng_stat *reject;
+	char           *addr;
 
 	NUTS_ADDR(addr, "inproc");
 
@@ -154,8 +157,8 @@ test_xresp_close_pipe_before_send(void)
 	nng_socket resp;
 	nng_socket surv;
 	nng_pipe   p;
-	nng_aio *  aio1;
-	nng_msg *  m;
+	nng_aio   *aio1;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
 	NUTS_PASS(nng_surveyor0_open(&surv));
@@ -167,13 +170,20 @@ test_xresp_close_pipe_before_send(void)
 	NUTS_MARRY(surv, resp);
 	NUTS_SEND(surv, "test");
 
-	nng_recv_aio(resp, aio1);
+	nng_socket_recv(resp, aio1);
 	nng_aio_wait(aio1);
 	NUTS_PASS(nng_aio_result(aio1));
 	NUTS_TRUE((m = nng_aio_get_msg(aio1)) != NULL);
 	p = nng_msg_get_pipe(m);
 	NUTS_PASS(nng_pipe_close(p));
+	uint64_t end = nuts_clock() + 1000;
+	while (nng_socket_id(nng_pipe_socket(p)) > 0 && nuts_clock() < end) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_TRUE(nng_socket_id(nng_pipe_socket(p)) < 0);
 	NUTS_PASS(nng_sendmsg(resp, m, 0));
+
+	NUTS_STAT(resp, "tx_drop", NNG_UNIT_MESSAGES, 1);
 
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
@@ -186,9 +196,9 @@ test_xresp_close_pipe_during_send(void)
 	nng_socket resp;
 	nng_socket surv;
 	nng_pipe   p;
-	nng_msg *  m;
+	nng_msg   *m;
 
-	NUTS_PASS(nng_respondent_open_raw(&resp));
+	NUTS_PASS(nng_respondent0_open_raw(&resp));
 	NUTS_PASS(nng_surveyor0_open_raw(&surv));
 	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_SENDTIMEO, 200));
@@ -215,6 +225,8 @@ test_xresp_close_pipe_during_send(void)
 		// protocol does not exert back-pressure
 		NUTS_PASS(nng_sendmsg(resp, m, 0));
 	}
+	NUTS_STAT_GE(resp, "tx_drop", NNG_UNIT_MESSAGES, 1);
+
 	NUTS_PASS(nng_pipe_close(p));
 
 	NUTS_CLOSE(surv);
@@ -226,7 +238,7 @@ test_xresp_close_during_recv(void)
 {
 	nng_socket resp;
 	nng_socket surv;
-	nng_msg *  m;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
 	NUTS_PASS(nng_surveyor0_open_raw(&surv));
@@ -255,13 +267,30 @@ static void
 test_xresp_recv_aio_stopped(void)
 {
 	nng_socket resp;
-	nng_aio *  aio;
+	nng_aio   *aio;
 
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 
 	nng_aio_stop(aio);
-	nng_recv_aio(resp, aio);
+	nng_socket_recv(resp, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ESTOPPED);
+	NUTS_CLOSE(resp);
+	nng_aio_free(aio);
+}
+
+static void
+test_xresp_recv_aio_canceled(void)
+{
+	nng_socket resp;
+	nng_aio   *aio;
+
+	NUTS_PASS(nng_respondent0_open_raw(&resp));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+
+	nng_socket_recv(resp, aio);
+	nng_aio_cancel(aio);
 	nng_aio_wait(aio);
 	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
 	NUTS_CLOSE(resp);
@@ -273,7 +302,7 @@ test_xresp_send_no_header(void)
 {
 	nng_socket resp;
 	nng_socket surv;
-	nng_msg *  m;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_surveyor0_open_raw(&surv));
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
@@ -288,6 +317,9 @@ test_xresp_send_no_header(void)
 	NUTS_PASS(nng_sendmsg(resp, m, 0));
 	NUTS_FAIL(nng_recvmsg(resp, &m, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(resp, "tx_malformed", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(resp, "tx_drop", NNG_UNIT_MESSAGES, 0);
+
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
 }
@@ -297,7 +329,7 @@ test_xresp_recv_garbage(void)
 {
 	nng_socket resp;
 	nng_socket surv;
-	nng_msg *  m;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
 	NUTS_PASS(nng_surveyor0_open_raw(&surv));
@@ -312,6 +344,8 @@ test_xresp_recv_garbage(void)
 	NUTS_PASS(nng_sendmsg(surv, m, 0));
 	NUTS_FAIL(nng_recvmsg(resp, &m, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(resp, "rx_malformed", NNG_UNIT_MESSAGES, 1);
+
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
 }
@@ -322,7 +356,6 @@ test_xresp_ttl_option(void)
 	nng_socket  resp;
 	int         v;
 	bool        b;
-	size_t      sz;
 	const char *opt = NNG_OPT_MAXTTL;
 
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
@@ -335,15 +368,7 @@ test_xresp_ttl_option(void)
 	NUTS_PASS(nng_socket_set_int(resp, opt, 3));
 	NUTS_PASS(nng_socket_get_int(resp, opt, &v));
 	NUTS_TRUE(v == 3);
-	v  = 0;
-	sz = sizeof(v);
-	NUTS_PASS(nng_socket_get(resp, opt, &v, &sz));
-	NUTS_TRUE(v == 3);
-	NUTS_TRUE(sz == sizeof(v));
 
-	NUTS_FAIL(nng_socket_set(resp, opt, "", 1), NNG_EINVAL);
-	sz = 1;
-	NUTS_FAIL(nng_socket_get(resp, opt, &v, &sz), NNG_EINVAL);
 	NUTS_FAIL(nng_socket_set_bool(resp, opt, true), NNG_EBADTYPE);
 	NUTS_FAIL(nng_socket_get_bool(resp, opt, &b), NNG_EBADTYPE);
 
@@ -355,7 +380,7 @@ test_xresp_ttl_drop(void)
 {
 	nng_socket resp;
 	nng_socket surv;
-	nng_msg *  m;
+	nng_msg   *m;
 
 	NUTS_PASS(nng_respondent0_open_raw(&resp));
 	NUTS_PASS(nng_surveyor0_open_raw(&surv));
@@ -411,6 +436,12 @@ test_xresp_ttl_drop(void)
 
 	NUTS_FAIL(nng_recvmsg(resp, &m, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(resp, "ttl_drop", NNG_UNIT_MESSAGES, 2);
+	NUTS_STAT(resp, "rx_malformed", NNG_UNIT_MESSAGES, 0);
+
+	NUTS_STAT(resp, "rx_msgs", NNG_UNIT_MESSAGES, 2);
+	NUTS_STAT(resp, "rx_bytes", NNG_UNIT_BYTES, 12);
+
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
 }
@@ -428,6 +459,7 @@ NUTS_TESTS = {
 	    test_xresp_close_pipe_during_send },
 	{ "xrespond close during recv", test_xresp_close_during_recv },
 	{ "xrespond recv aio stopped", test_xresp_recv_aio_stopped },
+	{ "xrespond recv aio canceled", test_xresp_recv_aio_canceled },
 	{ "xrespond send no header", test_xresp_send_no_header },
 	{ "xrespond recv garbage", test_xresp_recv_garbage },
 	{ "xrespond ttl option", test_xresp_ttl_option },

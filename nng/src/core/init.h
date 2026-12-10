@@ -11,26 +11,16 @@
 #ifndef CORE_INIT_H
 #define CORE_INIT_H
 
-#include "core/nng_impl.h"
-
-// nni_init is called each time the user enters the library.  It ensures that
-// the library is initialized properly, and also deals with checks such as
-// whether the process has forked since last initialization.
-int nni_init(void);
-
-// nni_fini tears everything down.  In the future it may be used to ensure
-// that all resources used by the library are released back to the system.
-void nni_fini(void);
-
-// nni_init_param is used by applications (via nng_init_param) to configure
-// some tunable settings at runtime.  It must be called before any other NNG
-// functions are called, in order to have any effect at all.
-void nni_init_set_param(nng_init_parameter, uint64_t value);
+#include "defs.h"
 
 // subsystems can call this to obtain a parameter value.
-uint64_t nni_init_get_param(nng_init_parameter parameter, uint64_t default_value);
+nng_init_params *nni_init_get_params(void);
 
-// subsystems can set this to facilitate tests (only used in test code)
-void nni_init_set_effective(nng_init_parameter p, uint64_t value);
+// This is a one-way sanity check for public entry points.  It deliberately
+// remains true after nng_fini(), which does not make further use safe.
+bool nni_init_was_called(void);
+
+void nni_strerror_sys_init(void);
+void nni_strerror_sys_fini(void);
 
 #endif // CORE_INIT_H

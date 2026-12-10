@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -11,13 +11,19 @@
 #ifndef CORE_SOCKET_H
 #define CORE_SOCKET_H
 
+#include "defs.h"
+#include "msgqueue.h"
+#include "stats.h"
+
 extern int         nni_sock_find(nni_sock **, uint32_t);
 extern void        nni_sock_hold(nni_sock *);
 extern void        nni_sock_rele(nni_sock *);
 extern int         nni_sock_open(nni_sock **, const nni_proto *);
-extern void        nni_sock_close(nni_sock *);
+extern int         nni_sock_close(nni_sock *);
+extern void        nni_sock_close_device(nni_sock *);
 extern void        nni_sock_closeall(void);
 extern int         nni_sock_shutdown(nni_sock *);
+extern nng_err     nni_sock_device_hold(nni_sock *, nni_sock *);
 extern uint16_t    nni_sock_proto_id(nni_sock *);
 extern uint16_t    nni_sock_peer_id(nni_sock *);
 extern const char *nni_sock_proto_name(nni_sock *);
@@ -37,6 +43,8 @@ extern int nni_sock_getopt(
 extern void     nni_sock_send(nni_sock *, nni_aio *);
 extern void     nni_sock_recv(nni_sock *, nni_aio *);
 extern uint32_t nni_sock_id(nni_sock *);
+extern int      nni_sock_get_send_fd(nni_sock *s, int *fdp);
+extern int      nni_sock_get_recv_fd(nni_sock *s, int *fdp);
 
 // These are socket methods that protocol operations can expect to call.
 // Note that each of these should be called without any locks held, since
@@ -71,11 +79,10 @@ extern void nni_sock_set_pipe_cb(nni_sock *sock, int, nng_pipe_cb, void *);
 // sockets (will also return NNG_ENOTSUP).
 extern int nni_ctx_open(nni_ctx **, nni_sock *);
 
-// nni_ctx_find finds a context given its id.  The last argument should
-// be true if the context is acquired merely to close it, false otherwise.
-// (If the socket for the context is being closed, then this will return
-// NNG_ECLOSED unless the final argument is true.)
-extern int nni_ctx_find(nni_ctx **, uint32_t, bool);
+// nni_ctx_find finds a context given its id.
+extern int nni_ctx_find(nni_ctx **, uint32_t);
+
+extern void *nni_ctx_proto_data(nni_ctx *);
 
 // nni_ctx_rele is called to release a hold on the context.  These holds
 // are acquired by either nni_ctx_open or nni_ctx_find.  If the context
@@ -84,14 +91,12 @@ extern int nni_ctx_find(nni_ctx **, uint32_t, bool);
 // by the context is also released.
 extern void nni_ctx_rele(nni_ctx *);
 
-// nni_ctx_close is used to close the context.  It also implictly releases
+// nni_ctx_close is used to close the context.  It also implicitly releases
 // the context.
 extern void nni_ctx_close(nni_ctx *);
 
 // nni_ctx_id returns the context ID, which can be used with nni_ctx_find.
 extern uint32_t nni_ctx_id(nni_ctx *);
-
-extern void *nni_ctx_proto_data(nni_ctx *);
 
 // nni_ctx_recv receives asynchronously.
 extern void nni_ctx_recv(nni_ctx *, nni_aio *);

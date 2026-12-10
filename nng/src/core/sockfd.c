@@ -1,5 +1,5 @@
 //
-// Copyright 2023 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -10,17 +10,20 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <nng/nng.h>
-
-#include "core/nng_impl.h"
-#include "core/sockfd.h"
+#include "aio.h"
+#include "defs.h"
+#include "list.h"
+#include "options.h"
+#include "sockfd.h"
+#include "stream.h"
+#include "thread.h"
 
 // We will accept up to this many FDs to be queued up for
 // accept, before we start rejecting with NNG_ENOSPC.  Once
 // accept is performed, then another slot is available.
 #define NNG_SFD_LISTEN_QUEUE 16
 
-int
+nng_err
 nni_sfd_dialer_alloc(nng_stream_dialer **dp, const nng_url *url)
 {
 	NNI_ARG_UNUSED(dp);
@@ -63,19 +66,25 @@ sfd_listener_close(void *arg)
 	nni_mtx_unlock(&l->mtx);
 }
 
-static int
+static void
+sfd_listener_stop(void *arg)
+{
+	sfd_listener_close(arg);
+}
+
+static nng_err
 sfd_listener_listen(void *arg)
 {
 	NNI_ARG_UNUSED(arg);
 	// nothing really for us to do
-	return (0);
+	return (NNG_OK);
 }
 
 static void
 sfd_start_conn(sfd_listener *l, nni_aio *aio)
 {
 	int           fd;
-	int           rv;
+	nng_err       rv;
 	nni_sfd_conn *c;
 	NNI_ASSERT(l->listen_cnt > 0);
 	fd = l->listen_q[0];
@@ -93,7 +102,7 @@ sfd_start_conn(sfd_listener *l, nni_aio *aio)
 }
 
 static void
-sfd_cancel_accept(nni_aio *aio, void *arg, int rv)
+sfd_cancel_accept(nni_aio *aio, void *arg, nng_err rv)
 {
 	sfd_listener *l = arg;
 
@@ -109,12 +118,12 @@ static void
 sfd_listener_accept(void *arg, nng_aio *aio)
 {
 	sfd_listener *l = arg;
-	int           rv;
 
-	if (nni_aio_begin(aio) != 0) {
+	nni_mtx_lock(&l->mtx);
+	if (!nni_aio_start(aio, sfd_cancel_accept, l)) {
+		nni_mtx_unlock(&l->mtx);
 		return;
 	}
-	nni_mtx_lock(&l->mtx);
 	if (l->closed) {
 		nni_mtx_unlock(&l->mtx);
 		nni_aio_finish_error(aio, NNG_ECLOSED);
@@ -123,24 +132,21 @@ sfd_listener_accept(void *arg, nng_aio *aio)
 
 	if (l->listen_cnt) {
 		sfd_start_conn(l, aio);
-	} else if ((rv = nni_aio_schedule(aio, sfd_cancel_accept, l)) != 0) {
-		nni_aio_finish_error(aio, rv);
 	} else {
 		nni_aio_list_append(&l->accept_q, aio);
 	}
 	nni_mtx_unlock(&l->mtx);
 }
 
-static int
+static nng_err
 sfd_listener_set_fd(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	sfd_listener *l = arg;
 	nni_aio      *aio;
 	int           fd;
-	int           rv;
+	nng_err       rv;
 
-	if ((rv = nni_copyin_int(&fd, buf, sz, NNI_MININT, NNI_MAXINT, t)) !=
-	    0) {
+	if ((rv = nni_copyin_int(&fd, buf, sz, 0, NNI_MAXINT, t)) != NNG_OK) {
 		return (rv);
 	}
 
@@ -164,16 +170,7 @@ sfd_listener_set_fd(void *arg, const void *buf, size_t sz, nni_type t)
 	}
 
 	nni_mtx_unlock(&l->mtx);
-	return (0);
-}
-
-static int
-sfd_listener_get_addr(void *arg, void *buf, size_t *szp, nni_type t)
-{
-	NNI_ARG_UNUSED(arg);
-	nng_sockaddr      sa;
-	sa.s_family = NNG_AF_UNSPEC;
-	return (nni_copyout_sockaddr(&sa, buf, szp, t));
+	return (NNG_OK);
 }
 
 static const nni_option sfd_listener_options[] = {
@@ -182,15 +179,11 @@ static const nni_option sfd_listener_options[] = {
 	    .o_set  = sfd_listener_set_fd,
 	},
 	{
-	    .o_name = NNG_OPT_LOCADDR,
-	    .o_get = sfd_listener_get_addr,
-	},
-	{
 	    .o_name = NULL,
 	},
 };
 
-static int
+static nng_err
 sfd_listener_get(
     void *arg, const char *name, void *buf, size_t *szp, nni_type t)
 {
@@ -198,7 +191,7 @@ sfd_listener_get(
 	return (nni_getopt(sfd_listener_options, name, l, buf, szp, t));
 }
 
-static int
+static nng_err
 sfd_listener_set(
     void *arg, const char *name, const void *buf, size_t sz, nni_type t)
 {
@@ -206,7 +199,7 @@ sfd_listener_set(
 	return (nni_setopt(sfd_listener_options, name, l, buf, sz, t));
 }
 
-int
+nng_err
 nni_sfd_listener_alloc(nng_stream_listener **lp, const nng_url *url)
 {
 	sfd_listener *l;
@@ -223,11 +216,12 @@ nni_sfd_listener_alloc(nng_stream_listener **lp, const nng_url *url)
 
 	l->ops.sl_free   = sfd_listener_free;
 	l->ops.sl_close  = sfd_listener_close;
+	l->ops.sl_stop   = sfd_listener_stop;
 	l->ops.sl_listen = sfd_listener_listen;
 	l->ops.sl_accept = sfd_listener_accept;
 	l->ops.sl_get    = sfd_listener_get;
 	l->ops.sl_set    = sfd_listener_set;
 
 	*lp = (void *) l;
-	return (0);
+	return (NNG_OK);
 }

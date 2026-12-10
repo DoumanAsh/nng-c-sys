@@ -1,5 +1,6 @@
-use std::env;
-use std::path::PathBuf;
+use std::{fs, env};
+use std::io::{self, BufRead};
+use std::path::{self, PathBuf};
 use std::process::Command;
 
 const INCLUDE_PATH: &str = "nng/include";
@@ -29,49 +30,51 @@ fn generate_lib() {
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-pub const NNG_OPT_SOCKNAME: &[u8] = b\"socket-name\0\";
-pub const NNG_OPT_RAW: &[u8] = b\"raw\0\";
-pub const NNG_OPT_PROTO: &[u8] = b\"protocol\0\";
-pub const NNG_OPT_PROTONAME: &[u8] = b\"protocol-name\0\";
-pub const NNG_OPT_PEER: &[u8] = b\"peer\0\";
-pub const NNG_OPT_PEERNAME: &[u8] = b\"peer-name\0\";
-pub const NNG_OPT_RECVBUF: &[u8] = b\"recv-buffer\0\";
-pub const NNG_OPT_SENDBUF: &[u8] = b\"send-buffer\0\";
-pub const NNG_OPT_RECVFD: &[u8] = b\"recv-fd\0\";
-pub const NNG_OPT_SENDFD: &[u8] = b\"send-fd\0\";
-pub const NNG_OPT_RECVTIMEO: &[u8] = b\"recv-timeout\0\";
-pub const NNG_OPT_SENDTIMEO: &[u8] = b\"send-timeout\0\";
-pub const NNG_OPT_LOCADDR: &[u8] = b\"local-address\0\";
-pub const NNG_OPT_REMADDR: &[u8] = b\"remote-address\0\";
-pub const NNG_OPT_URL: &[u8] = b\"url\0\";
-pub const NNG_OPT_MAXTTL: &[u8] = b\"ttl-max\0\";
-pub const NNG_OPT_RECVMAXSZ: &[u8] = b\"recv-size-max\0\";
-pub const NNG_OPT_RECONNMINT: &[u8] = b\"reconnect-time-min\0\";
-pub const NNG_OPT_RECONNMAXT: &[u8] = b\"reconnect-time-max\0\";
-pub const NNG_OPT_PEER_GID: &[u8] = b\"ipc:peer-gid\0\";
-pub const NNG_OPT_PEER_PID: &[u8] = b\"ipc:peer-pid\0\";
-pub const NNG_OPT_PEER_UID: &[u8] = b\"ipc:peer-uid\0\";
-pub const NNG_OPT_PEER_ZONEID: &[u8] = b\"ipc:peer-zoneid\0\";
-
-pub const NNG_OPT_SUB_SUBSCRIBE: &[u8] = b\"sub:subscribe\0\";
-pub const NNG_OPT_SUB_UNSUBSCRIBE: &[u8] = b\"sub:unsubscribe\0\";
-pub const NNG_OPT_SUB_PREFNEW: &[u8] = b\"sub:prefnew\0\";
-
-pub const NNG_OPT_PAIR1_POLY: &[u8] = b\"pair1:polyamorous\0\";
-
-pub const NNG_OPT_REQ_RESENDTIME: &[u8] = b\"req:resend-time\0\";
-pub const NNG_OPT_REQ_RESENDTICK: &[u8] = b\"req:resend-tick\0\";
-
-pub const NNG_OPT_SURVEYOR_SURVEYTIME: &[u8] = b\"surveyor:survey-time\0\";
-
-pub const NNG_OPT_TLS_AUTH_MODE: &[u8] = b\"tls-authmode\0\";
-pub const NNG_OPT_TLS_CA_FILE: &[u8] = b\"tls-ca-file\0\";
-pub const NNG_OPT_TLS_CERT_KEY_FILE: &[u8] = b\"tls-cert-key-file\0\";
-pub const NNG_OPT_TLS_CONFIG: &[u8] = b\"tls-config\0\";
-pub const NNG_OPT_TLS_SERVER_NAME: &[u8] = b\"tls-server-name\0\";
-pub const NNG_OPT_TLS_VERIFIED: &[u8] = b\"tls-verified\0\";
-pub const NNG_OPT_TLS_PEER_CN: &[u8] = b\"tls-peer-cn\0\";
-pub const NNG_OPT_TLS_PEER_ALT_NAMES: &[u8] = b\"tls-peer-alt-names\0\";
+pub const NNG_OPT_RECVBUF: &[u8] = b\"recv-buffer\\0\";
+pub const NNG_OPT_SENDBUF: &[u8] = b\"send-buffer\\0\";
+pub const NNG_OPT_RECVTIMEO: &[u8] = b\"recv-timeout\\0\";
+pub const NNG_OPT_SENDTIMEO: &[u8] = b\"send-timeout\\0\";
+pub const NNG_OPT_MAXTTL: &[u8] = b\"ttl-max\\0\";
+pub const NNG_OPT_RECVMAXSZ: &[u8] = b\"recv-size-max\\0\";
+pub const NNG_OPT_RECONNMINT: &[u8] = b\"reconnect-time-min\\0\";
+pub const NNG_OPT_RECONNMAXT: &[u8] = b\"reconnect-time-max\\0\";
+pub const NNG_OPT_TLS_VERIFIED: &[u8] = b\"tls-verified\\0\";
+pub const NNG_OPT_TLS_PEER_CN: &[u8] = b\"tls-peer-cn\\0\";
+pub const NNG_OPT_TCP_NODELAY: &[u8] = b\"tcp-nodelay\\0\";
+pub const NNG_OPT_TCP_KEEPALIVE: &[u8] = b\"tcp-keepalive\\0\";
+pub const NNG_OPT_BOUND_PORT: &[u8] = b\"bound-port\\0\";
+pub const NNG_OPT_UDP_COPY_MAX: &[u8] = b\"udp:copy-max\\0\";
+pub const NNG_OPT_UDP_CONN_RETRY: &[u8] = b\"udp:conn-retry\\0\";
+pub const NNG_OPT_UDP_CONN_EXPIRE: &[u8] = b\"udp:conn-expire\\0\";
+pub const NNG_OPT_UDP_MAX_PEERS: &[u8] = b\"udp:max-peers\\0\";
+pub const NNG_OPT_DTLS_CONN_RATE: &[u8] = b\"dtls:conn-rate\\0\";
+pub const NNG_OPT_IPC_PERMISSIONS: &[u8] = b\"ipc:permissions\\0\";
+pub const NNG_OPT_IPC_OWNER: &[u8] = b\"ipc:owner\\0\";
+pub const NNG_OPT_IPC_GROUP: &[u8] = b\"ipc:group\\0\";
+pub const NNG_OPT_PEER_UID: &[u8] = b\"ipc:peer-uid\\0\";
+pub const NNG_OPT_PEER_GID: &[u8] = b\"ipc:peer-gid\\0\";
+pub const NNG_OPT_PEER_PID: &[u8] = b\"ipc:peer-pid\\0\";
+pub const NNG_OPT_PEER_ZONEID: &[u8] = b\"ipc:peer-zoneid\\0\";
+pub const NNG_OPT_WS_HEADER: &[u8] = b\"ws:header:\\0\";
+pub const NNG_OPT_WS_HEADER_NEXT: &[u8] = b\"ws:hdr-next\\0\";
+pub const NNG_OPT_WS_HEADER_RESET: &[u8] = b\"ws:hdr-reset\\0\";
+pub const NNG_OPT_WS_HEADER_KEY: &[u8] = b\"ws:hdr-key\\0\";
+pub const NNG_OPT_WS_HEADER_VALUE: &[u8] = b\"ws:hdr-val\\0\";
+pub const NNG_OPT_WS_REQUEST_URI: &[u8] = b\"ws:request-uri\\0\";
+pub const NNG_OPT_WS_TREE: &[u8] = b\"ws:tree\\0\";
+pub const NNG_OPT_WS_SENDMAXFRAME: &[u8] = b\"ws:txframe-max\\0\";
+pub const NNG_OPT_WS_RECVMAXFRAME: &[u8] = b\"ws:rxframe-max\\0\";
+pub const NNG_OPT_WS_PROTOCOL: &[u8] = b\"ws:protocol\\0\";
+pub const NNG_OPT_WS_FOLLOW_REDIRECTS: &[u8] = b\"ws:follow-redirects\\0\";
+pub const NNG_OPT_WS_SEND_TEXT: &[u8] = b\"ws:send-text\\0\";
+pub const NNG_OPT_WS_RECV_TEXT: &[u8] = b\"ws:recv-text\\0\";
+pub const NNG_OPT_SOCKET_FD: &[u8] = b\"socket:fd\\0\";
+pub const NNG_OPT_LISTEN_FD: &[u8] = b\"listen-fd\\0\";
+pub const NNG_OPT_PAIR1_POLY: &[u8] = b\"pair1:polyamorous\\0\";
+pub const NNG_OPT_SUB_PREFNEW: &[u8] = b\"sub:prefnew\\0\";
+pub const NNG_OPT_REQ_RESENDTIME: &[u8] = b\"req:resend-time\\0\";
+pub const NNG_OPT_REQ_RESENDTICK: &[u8] = b\"req:resend-tick\\0\";
+pub const NNG_OPT_SURVEYOR_SURVEYTIME: &[u8] = b\"surveyor:survey-time\\0\";
 
 pub const NNG_FLAG_ALLOC: core::ffi::c_int = 1;
 pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
@@ -83,30 +86,8 @@ pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
     let paths = [
         //main header
         "nng.h",
-        //protocols
-        "protocol/bus0/bus.h",
-        "protocol/pair0/pair.h",
-        "protocol/pair1/pair.h",
-        "protocol/pipeline0/pull.h",
-        "protocol/pipeline0/push.h",
-        "protocol/pubsub0/pub.h",
-        "protocol/pubsub0/sub.h",
-        "protocol/reqrep0/rep.h",
-        "protocol/reqrep0/req.h",
-        "protocol/survey0/respond.h",
-        "protocol/survey0/survey.h",
-        //transports
-        "transport/inproc/inproc.h",
-        "transport/ipc/ipc.h",
-        "transport/tcp/tcp.h",
-        "transport/tls/tls.h",
-        "transport/ws/websocket.h",
-        "supplemental/http/http.h",
-        "supplemental/tls/tls.h",
-        //Utils
-        "supplemental/util/platform.h",
-        //Experimental features
-        //"nng/transport/zerotier/zerotier.h",
+        //main header
+        "http.h",
     ];
 
     for path in paths {
@@ -139,7 +120,7 @@ pub const NNG_FLAG_NONBLOCK: core::ffi::c_int = 2;
 #[cfg(not(feature = "build-bindgen"))]
 fn generate_lib() {}
 
-fn get_android_vars() -> Option<(PathBuf, &'static str)> {
+fn get_android_vars(target: &str) -> Option<(PathBuf, &'static str)> {
     if let Ok(android_ndk) = env::var("ANDROID_NDK_HOME") {
         let mut toolchain_file = PathBuf::new();
         toolchain_file.push(android_ndk);
@@ -147,8 +128,7 @@ fn get_android_vars() -> Option<(PathBuf, &'static str)> {
         toolchain_file.push("cmake");
         toolchain_file.push("android.toolchain.cmake");
 
-        let target = env::var("TARGET").unwrap();
-        let abi = match target.as_str() {
+        let abi = match target {
             "armv7-linux-androideabi" => "armeabi-v7a",
             "aarch64-linux-android" => "arm64-v8a",
             "i686-linux-android" => "x86",
@@ -173,39 +153,60 @@ fn set_cmake_define_if_present(config: &mut cmake::Config, name: &str) {
 }
 
 #[cfg(feature = "tls")]
-fn build_mbedtls(nng: &mut cmake::Config, is_ninja: bool) {
-    const MBEDTLS: &str = "mbedtls-3.6.7";
-    let mut config = cmake::Config::new(MBEDTLS);
-
-    if let Some((toolchain_file, abi)) = get_android_vars() {
-        config.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
-        config.define("ANDROID_ABI", abi);
-
-        set_cmake_define_if_present(&mut config, "ANDROID_PLATFORM");
-        set_cmake_define_if_present(&mut config, "ANDROID_STL");
-        set_cmake_define_if_present(&mut config, "ANDROID_ARM_MODE");
-        set_cmake_define_if_present(&mut config, "ANDROID_ARM_NEON");
+fn find_available_tls_engine() -> Option<&'static str> {
+    if env::var("OPENSSL_ROOT_DIR").is_ok() || cfg!(feature = "tls-openssl") {
+        Some("openssl")
+    } else if env::var("MBEDTLS_ROOT").is_ok() || cfg!(feature = "tls-mbedtls") {
+        Some("mbed")
+    } else {
+        None
     }
+}
 
-    if is_ninja {
-        config.generator("Ninja");
+fn extract_lib_info(target: &str, lib: &path::Path) -> bool {
+    let file_name = match lib.file_name().and_then(|name| name.to_str()) {
+        Some(file_name) => file_name,
+        None => {
+            println!("cargo:warning=Library '{}' is not file", lib.display());
+            return false;
+        }
+    };
+    let (mut lib_name, extension) = match file_name.split_once('.') {
+        Some((lib_name, extension)) => {
+            (lib_name, extension.split_once('.').map(|(ext, _)| ext).unwrap_or(extension))
+        },
+        None => {
+            println!("cargo:warning=Library '{}' is missing extension", lib.display());
+            return false;
+        }
+    };
+    let lib_kind = match extension {
+        "a" | "lib" => Some("static"),
+        "so" | "dll" | "dylib" | "bundle" => Some("dylib"),
+        _ => {
+            println!("cargo:warning=Unknown library '{file_name}' extension {extension}");
+            None
+        }
+    };
+
+    if let (Some(lib_kind), Some(lib_dir)) = (lib_kind, lib.parent()) {
+        if !target.contains("windows-msvc") {
+            if let Some(trimmed) = lib_name.strip_prefix("lib") {
+                lib_name = trimmed;
+            }
+        }
+        println!("cargo:rustc-link-lib={lib_kind}={lib_name}");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        true
+    } else {
+        false
     }
-    config.define("ENABLE_PROGRAMS", "OFF");
-    config.define("ENABLE_TESTING", "OFF");
-
-    let dest = config.build();
-
-    nng.define("MBEDTLS_ROOT_DIR", &dest);
-
-    println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib").display());
-    // On some 64bit Linux distributions the library directory is `lib64` instead of `lib`
-    #[cfg(target_os = "linux")]
-    println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib64").display());
 }
 
 fn build() {
+    let target = env::var("TARGET").unwrap();
     let abs_include =
-        std::fs::canonicalize(INCLUDE_PATH).expect("To get absolute path to brotlie include");
+        std::fs::canonicalize(INCLUDE_PATH).expect("To get absolute path to nng include");
     let is_ninja = Command::new("ninja")
         .arg("--version")
         .status()
@@ -215,7 +216,7 @@ fn build() {
 
     let mut config = cmake::Config::new("nng");
 
-    if let Some((toolchain_file, abi)) = get_android_vars() {
+    if let Some((toolchain_file, abi)) = get_android_vars(&target) {
         config.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
         config.define("ANDROID_ABI", abi);
 
@@ -230,10 +231,14 @@ fn build() {
         config.generator("Ninja");
     }
 
+    //Static linking only
+    config.define("BUILD_SHARED_LIBS", "OFF");
+    //Do not build the nng command line tools.
+    config.define("NNG_TOOLS", "OFF");
+    config.define("NNG_ENABLE_NNGCAT", "OFF");
+
     config.define("NNG_TESTS", "OFF");
-    config.define("NNG_ENABLE_COMPAT", "OFF");
-    //File descriptor is experimental transport so don't use it
-    //idk why it is ON by default
+    //BSD sockets are too much of niche
     config.define("NNG_TRANSPORT_FDC", "OFF");
     config.define("NNG_ENABLE_COVERAGE", "OFF");
 
@@ -267,34 +272,55 @@ fn build() {
     }
     #[cfg(feature = "tls")]
     {
-        let lib_prefix = if cfg!(feature = "tls-no-vendored") {
-            #[cfg(all(unix, feature = "tls-pkg-config"))] {
-                let result = pkg_config::probe_library("mbedtls").unwrap();
-                for link_path in result.link_paths {
-                    println!("cargo:rustc-link-search=native={}", link_path.display());
-                }
-            }
-            "dylib"
-        } else {
-            build_mbedtls(&mut config, is_ninja);
-            "static"
-        };
-
-        #[cfg(windows)]
-        println!("cargo:rustc-link-lib=dylib=Bcrypt");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedcrypto");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedtls");
-        println!("cargo:rustc-link-lib={lib_prefix}=mbedx509");
-
         config.define("NNG_TRANSPORT_TLS", "ON");
         config.define("NNG_ENABLE_TLS", "ON");
+        if let Some(engine) = find_available_tls_engine() {
+            config.define("NNG_TLS_ENGINE", engine);
+        }
     }
 
-    println!("cargo:rustc-link-lib=static=nng");
     let dest = config.build();
+    let cmake_cache = dest.join("build").join("CMakeCache.txt");
+    let mut link_mbed = false;
+    match fs::File::open(&cmake_cache) {
+        Ok(cache) => {
+            let cache = io::BufReader::new(cache);
+            for line in cache.lines() {
+                match line {
+                    Ok(line) => if let Some((key, value)) = line.split_once('=') {
+                        match key {
+                            "OPENSSL_CRYPTO_LIBRARY:FILEPATH" | "OPENSSL_SSL_LIBRARY:FILEPATH" => {
+                                let lib = path::Path::new(value);
+                                extract_lib_info(&target, lib);
+                            },
+                            "MBEDCRYPTO_LIBRARY:FILEPATH" | "MBEDTLS_LIBRARY:FILEPATH" | "MBEDX509_LIBRARY:FILEPATH" => {
+                                let lib = path::Path::new(value);
+                                if extract_lib_info(&target, lib) {
+                                    link_mbed = true;
+                                }
+                            },
+                            _ => continue
+                        }
+                    },
+                    Err(error) => {
+                        println!("cargo:warning=CMakeCache.txt IO error: {error}");
+                    }
+                }
+            }
+        },
+        Err(error) => {
+            println!("cargo:warning=Unable to read CMakeCache.txt: {error}");
+        }
+    }
 
+    if link_mbed {
+        #[cfg(windows)]
+        println!("cargo:rustc-link-lib=dylib=Bcrypt");
+    }
     #[cfg(windows)]
     println!("cargo:rustc-link-lib=dylib=Advapi32");
+
+    println!("cargo:rustc-link-lib=static=nng");
     println!("cargo:rustc-link-search=native={}", dest.as_path().join("lib").display());
     // On some 64bit Linux distributions the library directory is `lib64` instead of `lib`
     #[cfg(target_os = "linux")]

@@ -1,5 +1,5 @@
 //
-// Copyright 2020 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Cody Piersall <cody.piersall@gmail.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -8,12 +8,29 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <nuts.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#endif
+
+#include "../../../core/nng_impl.h"
+#include "../../../core/sockimpl.h"
+#include "../../../testing/nuts.h"
+
+extern nni_aio *nni_ipc_test_conn_aio(void *);
 
 #ifdef NNG_PLATFORM_POSIX
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
+#ifdef NNG_PLATFORM_SUNOS
+#include <zone.h>
+#endif
+#ifdef NNG_PLATFORM_WINDOWS
+#include <windows.h>
+#endif
+#if defined(NNG_PLATFORM_WINDOWS) && defined(NNG_HAVE_UNIX_SOCKETS)
+#include <afunix.h>
 #endif
 
 void
@@ -38,6 +55,22 @@ test_path_too_long(void)
 }
 
 void
+test_ipc_unavailable(void)
+{
+	nng_socket s;
+	char      *addr;
+
+	NUTS_OPEN(s);
+	NUTS_ADDR(addr, "ipc");
+	NUTS_FAIL(nng_listen(s, addr, NULL, 0), NNG_ENOTSUP);
+	NUTS_FAIL(nng_dial(s, addr, NULL, NNG_FLAG_NONBLOCK), NNG_ENOTSUP);
+	NUTS_ADDR(addr, "unix");
+	NUTS_FAIL(nng_listen(s, addr, NULL, 0), NNG_ENOTSUP);
+	NUTS_FAIL(nng_dial(s, addr, NULL, NNG_FLAG_NONBLOCK), NNG_ENOTSUP);
+	NUTS_CLOSE(s);
+}
+
+void
 test_ipc_dialer_perms(void)
 {
 	nng_socket s;
@@ -55,27 +88,20 @@ test_ipc_dialer_perms(void)
 void
 test_ipc_dialer_properties(void)
 {
-	nng_socket   s;
-	nng_dialer   d;
-	nng_sockaddr sa;
-	size_t       z;
-	char        *addr;
+	nng_socket s;
+	nng_dialer d;
+	size_t     z;
+	char      *addr;
 
 	NUTS_ADDR(addr, "ipc");
 	NUTS_OPEN(s);
 	NUTS_PASS(nng_dial(s, addr, &d, NNG_FLAG_NONBLOCK));
-	// Dialers don't have local addresses.
-	NUTS_FAIL(nng_dialer_get_addr(d, NNG_OPT_LOCADDR, &sa), NNG_ENOTSUP);
-
-	NUTS_FAIL(
-	    nng_dialer_set(d, NNG_OPT_LOCADDR, &sa, sizeof(sa)), NNG_ENOTSUP);
 
 	z = 8192;
 	NUTS_PASS(nng_dialer_set_size(d, NNG_OPT_RECVMAXSZ, z));
 	z = 0;
 	NUTS_PASS(nng_dialer_get_size(d, NNG_OPT_RECVMAXSZ, &z));
 	NUTS_TRUE(z == 8192);
-	NUTS_FAIL(nng_dialer_set_bool(d, NNG_OPT_RAW, true), NNG_ENOTSUP);
 	NUTS_CLOSE(s);
 }
 
@@ -119,44 +145,162 @@ test_ipc_listener_perms(void)
 }
 
 void
+test_ipc_listener_owner_group(void)
+{
+	nng_socket   s;
+	nng_listener l;
+	char        *addr;
+
+#ifndef _WIN32
+	char       *path;
+	struct stat st;
+#endif
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s);
+	NUTS_PASS(nng_listener_create(&l, s, addr));
+
+#ifdef _WIN32
+	NUTS_FAIL(nng_listener_set_int(l, NNG_OPT_IPC_OWNER, 0), NNG_ENOTSUP);
+	NUTS_FAIL(nng_listener_set_int(l, NNG_OPT_IPC_GROUP, 0), NNG_ENOTSUP);
+#else
+	path = &addr[strlen("ipc://")];
+	NUTS_FAIL(nng_listener_set_int(l, NNG_OPT_IPC_OWNER, -1), NNG_EINVAL);
+	NUTS_FAIL(nng_listener_set_int(l, NNG_OPT_IPC_GROUP, -1), NNG_EINVAL);
+	NUTS_PASS(nng_listener_set_int(l, NNG_OPT_IPC_OWNER, (int) getuid()));
+	NUTS_PASS(nng_listener_set_int(l, NNG_OPT_IPC_GROUP, (int) getgid()));
+	NUTS_PASS(nng_listener_start(l, 0));
+	NUTS_TRUE(stat(path, &st) == 0);
+	NUTS_TRUE(st.st_uid == getuid());
+	NUTS_TRUE(st.st_gid == getgid());
+	NUTS_FAIL(nng_listener_set_int(l, NNG_OPT_IPC_OWNER, (int) getuid()),
+	    NNG_EBUSY);
+	NUTS_FAIL(nng_listener_set_int(l, NNG_OPT_IPC_GROUP, (int) getgid()),
+	    NNG_EBUSY);
+#endif
+
+	NUTS_CLOSE(s);
+}
+
+void
 test_ipc_listener_properties(void)
 {
 	nng_socket   s;
 	nng_listener l;
-	nng_sockaddr sa;
 	size_t       z;
 	char        *addr;
 
 	NUTS_ADDR(addr, "ipc");
 	NUTS_OPEN(s);
 	NUTS_PASS(nng_listen(s, addr, &l, 0));
-	NUTS_PASS(nng_listener_get_addr(l, NNG_OPT_LOCADDR, &sa));
-	NUTS_TRUE(sa.s_ipc.sa_family == NNG_AF_IPC);
-	NUTS_MATCH(sa.s_ipc.sa_path, addr + strlen("ipc://"));
 
-	NUTS_FAIL(nng_listener_set(l, NNG_OPT_LOCADDR, &sa, sizeof(sa)),
-	    NNG_EREADONLY);
 	z = 8192;
 	NUTS_PASS(nng_listener_set_size(l, NNG_OPT_RECVMAXSZ, z));
 	z = 0;
 	NUTS_PASS(nng_listener_get_size(l, NNG_OPT_RECVMAXSZ, &z));
 	NUTS_TRUE(z == 8192);
-	NUTS_FAIL(nng_listener_set_bool(l, NNG_OPT_RAW, true), NNG_ENOTSUP);
 	NUTS_CLOSE(s);
+}
+
+void
+test_ipc_ping_pong(void)
+{
+	nng_socket s0;
+	nng_socket s1;
+	char      *addr;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s0);
+	NUTS_OPEN(s1);
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_RECVTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_SENDTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_RECVTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_SENDTIMEO, 100));
+
+	NUTS_MARRY_EX(s0, s1, addr, NULL, NULL);
+
+	NUTS_SEND(s0, "ping");
+	NUTS_RECV(s1, "ping");
+	NUTS_SEND(s1, "pong");
+	NUTS_RECV(s0, "pong");
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s0);
+}
+
+void
+test_ipc_ping_pong_many(void)
+{
+	nng_socket s0;
+	nng_socket s1;
+	char      *addr;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s0);
+	NUTS_OPEN(s1);
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_RECVTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_SENDTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_RECVTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_SENDTIMEO, 100));
+
+	NUTS_MARRY_EX(s0, s1, addr, NULL, NULL);
+
+	for (int i = 0; i < 100; i++) {
+		NUTS_SEND(s0, "ping");
+		NUTS_RECV(s1, "ping");
+		NUTS_SEND(s1, "pong");
+		NUTS_RECV(s0, "pong");
+	}
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s0);
+}
+
+void
+test_ipc_huge_msg(void)
+{
+	nng_socket s0;
+	nng_socket s1;
+	char      *addr;
+	nng_msg   *m;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_PASS(nng_msg_alloc(&m, 1 << 20));
+	memset(nng_msg_body(m), 'a', 1 << 20);
+	NUTS_OPEN(s0);
+	NUTS_OPEN(s1);
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_RECVTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_SENDTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_RECVTIMEO, 100));
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_SENDTIMEO, 100));
+
+	NUTS_MARRY_EX(s0, s1, addr, NULL, NULL);
+
+	NUTS_PASS(nng_sendmsg(s0, m, 0));
+	NUTS_PASS(nng_recvmsg(s1, &m, 0));
+
+	NUTS_TRUE(nng_msg_len(m) == 1 << 20);
+	char *body = nng_msg_body(m);
+	for (int i = 0; i < 1 << 20; i++) {
+		if (body[i] != 'a') {
+			NUTS_TRUE(body[i] == 'a');
+			break;
+		}
+	}
+	nng_msg_free(m);
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s0);
 }
 
 void
 test_ipc_recv_max(void)
 {
-	char         msg[256];
-	char         rcvbuf[256];
+	char         msg[256]    = { 0 };
+	char         rcvbuf[256] = { 0 };
 	nng_socket   s0;
 	nng_socket   s1;
 	nng_listener l;
 	size_t       sz;
 	char        *addr;
 
-	NUTS_ENABLE_LOG(NNG_LOG_INFO);
 	NUTS_ADDR(addr, "ipc");
 	NUTS_OPEN(s0);
 	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_RECVTIMEO, 100));
@@ -180,6 +324,267 @@ test_ipc_recv_max(void)
 }
 
 void
+test_ipc_connect_refused(void)
+{
+	nng_socket s0;
+	nng_dialer d;
+	char      *addr;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s0);
+	NUTS_PASS(nng_socket_set_ms(s0, NNG_OPT_RECVTIMEO, 100));
+	NUTS_PASS(nng_socket_set_size(s0, NNG_OPT_RECVMAXSZ, 200));
+	NUTS_PASS(nng_dialer_create(&d, s0, addr));
+	NUTS_FAIL(nng_dialer_start(d, 0), NNG_ECONNREFUSED);
+	NUTS_CLOSE(s0);
+}
+
+void
+test_ipc_connect_blocking(void)
+{
+	nng_socket           s0;
+	nng_stream_listener *l;
+	char                *addr;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s0);
+
+	// start a listening stream listener but do not call accept
+	NUTS_PASS(nng_stream_listener_alloc(&l, addr));
+	NUTS_PASS(nng_stream_listener_listen(l));
+
+	NUTS_PASS(nng_dial(s0, addr, NULL, NNG_FLAG_NONBLOCK));
+	nng_msleep(100);
+	NUTS_CLOSE(s0);
+	nng_stream_listener_close(l);
+	nng_stream_listener_free(l);
+}
+
+void
+test_ipc_connect_blocking_accept(void)
+{
+	nng_socket           s0;
+	nng_stream_listener *l;
+	char                *addr;
+	nng_aio             *aio;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s0);
+
+	// start a listening stream listener but do not call accept
+	NUTS_PASS(nng_stream_listener_alloc(&l, addr));
+	NUTS_PASS(nng_stream_listener_listen(l));
+
+	NUTS_PASS(nng_dial(s0, addr, NULL, NNG_FLAG_NONBLOCK));
+	nng_msleep(100);
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_stream_listener_accept(l, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	nng_stream_close(nng_aio_get_output(aio, 0));
+	nng_stream_free(nng_aio_get_output(aio, 0));
+	nng_aio_free(aio);
+	NUTS_CLOSE(s0);
+	nng_stream_listener_close(l);
+	nng_stream_listener_free(l);
+}
+
+void
+test_ipc_listen_accept_cancel(void)
+{
+	nng_stream_listener *l;
+	char                *addr;
+	nng_aio             *aio;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+
+	// start a listening stream listener but do not call accept
+	NUTS_PASS(nng_stream_listener_alloc(&l, addr));
+	NUTS_PASS(nng_stream_listener_listen(l));
+	nng_stream_listener_accept(l, aio);
+	nng_msleep(100);
+	nng_aio_free(aio);
+	nng_stream_listener_close(l);
+	nng_stream_listener_free(l);
+}
+
+typedef struct {
+	nng_stream stream;
+	unsigned   freed;
+} ipc_test_stream;
+
+static void
+ipc_test_stream_free(void *arg)
+{
+	ipc_test_stream *stream = arg;
+	stream->freed++;
+}
+
+static void
+ipc_test_stream_noop(void *arg)
+{
+	NNI_ARG_UNUSED(arg);
+}
+
+static void
+ipc_test_stream_io(void *arg, nni_aio *aio)
+{
+	NNI_ARG_UNUSED(arg);
+	nni_aio_finish_error(aio, NNG_ENOTSUP);
+}
+
+static const nng_sockaddr *
+ipc_test_stream_addr(void *arg)
+{
+	static const nng_sockaddr addr = { 0 };
+	NNI_ARG_UNUSED(arg);
+	return (&addr);
+}
+
+static void
+test_ipc_canceled_conn_output(void)
+{
+	nng_socket       sock;
+	nng_listener     listener;
+	nng_dialer       dialer;
+	nni_listener    *l;
+	nni_dialer      *d;
+	char            *addr;
+	ipc_test_stream  accepted = { 0 };
+	ipc_test_stream  dialed   = { 0 };
+	const nng_stream ops      = {
+		.s_free      = ipc_test_stream_free,
+		.s_close     = ipc_test_stream_noop,
+		.s_stop      = ipc_test_stream_noop,
+		.s_send      = ipc_test_stream_io,
+		.s_recv      = ipc_test_stream_io,
+		.s_self_addr = ipc_test_stream_addr,
+		.s_peer_addr = ipc_test_stream_addr,
+	};
+	accepted.stream = dialed.stream = ops;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(sock);
+	NUTS_PASS(nng_listener_create(&listener, sock, addr));
+	NUTS_PASS(nng_dialer_create(&dialer, sock, addr));
+	NUTS_PASS(nni_listener_find(&l, (uint32_t) nng_listener_id(listener)));
+	NUTS_PASS(nni_dialer_find(&d, (uint32_t) nng_dialer_id(dialer)));
+	void            *endpoints[] = { l->l_data, d->d_data };
+	ipc_test_stream *streams[]   = { &accepted, &dialed };
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(endpoints); i++) {
+		nni_aio *aio = nni_ipc_test_conn_aio(endpoints[i]);
+		// An accept/connect can supply a stream just as AIO stop
+		// replaces its completion with ESTOPPED. The error callback
+		// still owns that stream and must free and detach it.
+		nni_aio_set_output(aio, 0, &streams[i]->stream);
+		nni_aio_finish_error(aio, NNG_ESTOPPED);
+		nni_aio_wait(aio);
+		NUTS_TRUE(streams[i]->freed == 1);
+		NUTS_NULL(nni_aio_get_output(aio, 0));
+	}
+	nni_listener_rele(l);
+	nni_dialer_rele(d);
+	NUTS_CLOSE(sock);
+	NUTS_TRUE(accepted.freed == 1);
+	NUTS_TRUE(dialed.freed == 1);
+}
+
+void
+test_ipc_listen_duplicate(void)
+{
+	nng_socket s0;
+	char      *addr;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s0);
+
+	// start a listening stream listener but do not call accept
+	NUTS_PASS(nng_listen(s0, addr, NULL, 0));
+	NUTS_FAIL(nng_listen(s0, addr, NULL, 0), NNG_EADDRINUSE);
+	NUTS_CLOSE(s0);
+}
+
+void
+test_ipc_listener_clean_stale(void)
+{
+#ifdef NNG_PLATFORM_POSIX
+	nng_socket           s0;
+	nng_stream_listener *l;
+	char                *addr;
+	char                *path;
+	char                 renamed[256];
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s0);
+
+	// start a listening stream listener but do not call accept
+	NUTS_PASS(nng_stream_listener_alloc(&l, addr));
+	NUTS_PASS(nng_stream_listener_listen(l));
+	path = addr + strlen("ipc://");
+	snprintf(renamed, sizeof(renamed), "%s.renamed", path);
+	NUTS_ASSERT(rename(path, renamed) == 0);
+	nng_stream_listener_close(l);
+	nng_stream_listener_free(l);
+	nng_msleep(100);
+	// put it back
+	NUTS_ASSERT(rename(renamed, path) == 0);
+
+	NUTS_PASS(nng_listen(s0, addr, NULL, 0));
+	nng_msleep(50);
+	NUTS_CLOSE(s0);
+#elif defined(NNG_PLATFORM_WINDOWS) && defined(NNG_HAVE_UNIX_SOCKETS)
+	nng_socket           s0;
+	nng_stream_listener *l;
+	char                *addr;
+	char                *path;
+	SOCKADDR_UN          sa;
+	SOCKET               stale;
+
+	NUTS_ADDR(addr, "unix");
+	NUTS_OPEN(s0);
+	path = addr + strlen("unix://");
+	NUTS_TRUE(strlen(path) < sizeof(sa.sun_path));
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	memcpy(sa.sun_path, path, strlen(path) + 1);
+	(void) DeleteFileA(path);
+	NUTS_TRUE((stale = WSASocket(AF_UNIX, SOCK_STREAM, 0, NULL, 0,
+	               WSA_FLAG_OVERLAPPED)) != INVALID_SOCKET);
+	NUTS_TRUE(bind(stale, (SOCKADDR *) &sa, sizeof(sa)) == 0);
+	closesocket(stale);
+
+	NUTS_PASS(nng_stream_listener_alloc(&l, addr));
+	NUTS_PASS(nng_stream_listener_listen(l));
+	nng_stream_listener_close(l);
+	nng_stream_listener_free(l);
+	NUTS_CLOSE(s0);
+#else
+	NUTS_SKIP("No UNIX socket support.");
+#endif
+}
+
+void
+test_unix_listener_duplicate(void)
+{
+#if defined(NNG_PLATFORM_WINDOWS) && defined(NNG_HAVE_UNIX_SOCKETS)
+	nng_socket s0;
+	nng_socket s1;
+	char      *addr;
+
+	NUTS_ADDR(addr, "unix");
+	NUTS_OPEN(s0);
+	NUTS_OPEN(s1);
+	NUTS_PASS(nng_listen(s0, addr, NULL, 0));
+	NUTS_FAIL(nng_listen(s1, addr, NULL, 0), NNG_EADDRINUSE);
+	NUTS_CLOSE(s0);
+	NUTS_CLOSE(s1);
+#else
+	NUTS_SKIP("Not Windows AF_UNIX.");
+#endif
+}
+
+void
 test_abstract_sockets(void)
 {
 #ifdef NNG_HAVE_ABSTRACT_SOCKETS
@@ -196,8 +601,8 @@ test_abstract_sockets(void)
 	NUTS_OPEN(s1);
 	NUTS_OPEN(s2);
 	NUTS_MARRY_EX(s1, s2, addr, &p1, &p2);
-	NUTS_PASS(nng_pipe_get_addr(p1, NNG_OPT_REMADDR, &sa1));
-	NUTS_PASS(nng_pipe_get_addr(p2, NNG_OPT_LOCADDR, &sa2));
+	NUTS_PASS(nng_pipe_peer_addr(p1, &sa1));
+	NUTS_PASS(nng_pipe_self_addr(p2, &sa2));
 	NUTS_TRUE(sa1.s_family == sa2.s_family);
 	NUTS_TRUE(sa1.s_family == NNG_AF_ABSTRACT);
 	NUTS_TRUE(sa1.s_abstract.sa_len == strlen(addr) - strlen(prefix));
@@ -206,53 +611,24 @@ test_abstract_sockets(void)
 	NUTS_RECV(s2, "ping");
 	NUTS_CLOSE(s1);
 	NUTS_CLOSE(s2);
+#else
+	NUTS_SKIP("No abstract sockets.");
 #endif
 }
 
 void
-test_abstract_auto_bind(void)
+test_abstract_autobind(void)
 {
 #ifdef NNG_HAVE_ABSTRACT_SOCKETS
-	nng_socket   s1;
-	nng_socket   s2;
-	char         addr[40];
-	char         name[12];
-	nng_sockaddr sa;
-	nng_listener l;
-	size_t       len;
+	nng_stream_listener *l;
 
-	snprintf(addr, sizeof(addr), "abstract://");
-
-	NUTS_OPEN(s1);
-	NUTS_OPEN(s2);
-	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_SENDTIMEO, 1000));
-	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_SENDTIMEO, 1000));
-	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_RECVTIMEO, 1000));
-	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_RECVTIMEO, 1000));
-	NUTS_PASS(nng_listen(s1, addr, &l, 0));
-
-	NUTS_PASS(nng_listener_get_addr(l, NNG_OPT_LOCADDR, &sa));
-	// Under linux there are either 8 or 5 hex characters.
-	NUTS_TRUE(sa.s_family == NNG_AF_ABSTRACT);
-	NUTS_TRUE(sa.s_abstract.sa_len < 10);
-
-	len = sa.s_abstract.sa_len;
-	memcpy(name, sa.s_abstract.sa_name, len);
-	name[len] = '\0';
-	NUTS_TRUE(strlen(name) == len);
-
-	(void) snprintf(addr, sizeof(addr), "abstract://%s", name);
-	NUTS_PASS(nng_dial(s2, addr, NULL, 0));
-
-	// first send the ping
-	NUTS_SEND(s1, "ping");
-	NUTS_RECV(s2, "ping");
-
-	NUTS_SEND(s2, "pong");
-	NUTS_RECV(s1, "pong");
-
-	NUTS_CLOSE(s1);
-	NUTS_CLOSE(s2);
+	// An empty abstract name asks the kernel to assign one.
+	NUTS_PASS(nng_stream_listener_alloc(&l, "abstract://"));
+	NUTS_PASS(nng_stream_listener_listen(l));
+	nng_stream_listener_close(l);
+	nng_stream_listener_free(l);
+#else
+	NUTS_SKIP("No abstract sockets.");
 #endif
 }
 
@@ -276,6 +652,8 @@ test_abstract_too_long(void)
 	NUTS_FAIL(nng_dial(s1, addr, NULL, NNG_FLAG_NONBLOCK), NNG_EADDRINVAL);
 
 	NUTS_CLOSE(s1);
+#else
+	NUTS_SKIP("No abstract sockets.");
 #endif
 }
 
@@ -289,9 +667,7 @@ test_abstract_null(void)
 	char       name[40];
 	char       rng[20];
 
-	nng_sockaddr sa;
 	nng_listener l;
-	size_t       len;
 
 	snprintf(rng, sizeof(rng), "%08x%08x", nng_random(), nng_random());
 	snprintf(name, sizeof(name), "a%%00b_%s", rng);
@@ -305,18 +681,6 @@ test_abstract_null(void)
 	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_listen(s1, addr, &l, 0));
 
-	NUTS_PASS(nng_listener_get_addr(l, NNG_OPT_LOCADDR, &sa));
-	// Under linux there are either 8 or 5 hex characters.
-	NUTS_TRUE(sa.s_family == NNG_AF_ABSTRACT);
-	NUTS_TRUE(sa.s_abstract.sa_len < 32);
-	len = sa.s_abstract.sa_len;
-	NUTS_TRUE(len == 20);
-	NUTS_TRUE(sa.s_abstract.sa_name[0] == 'a');
-	NUTS_TRUE(sa.s_abstract.sa_name[1] == '\0');
-	NUTS_TRUE(sa.s_abstract.sa_name[2] == 'b');
-	NUTS_TRUE(sa.s_abstract.sa_name[3] == '_');
-	NUTS_TRUE(memcmp(&sa.s_abstract.sa_name[4], rng, 16) == 0);
-
 	NUTS_PASS(nng_dial(s2, addr, NULL, 0));
 
 	// first send the ping
@@ -328,29 +692,48 @@ test_abstract_null(void)
 
 	NUTS_CLOSE(s1);
 	NUTS_CLOSE(s2);
+#else
+	NUTS_SKIP("No abstract sockets.");
 #endif
 }
 
 void
-test_unix_alias(void)
+test_unix_scheme(void)
 {
+#if defined(NNG_PLATFORM_POSIX) || defined(NNG_HAVE_UNIX_SOCKETS)
+	nng_socket s1;
+	nng_socket s2;
+	char       addr2[NNG_MAXADDRLEN + 8];
 #ifdef NNG_PLATFORM_POSIX
-	nng_socket   s1;
-	nng_socket   s2;
-	char         addr1[32];
-	char         addr2[32];
-	char         rng[20];
+	char addr1[32];
+	char rng[20];
+#endif
+	char        *a1;
+	char        *a2;
 	nng_sockaddr sa1;
 	nng_sockaddr sa2;
 	nng_msg     *msg;
 	nng_pipe     p;
+#ifdef NNG_PLATFORM_WINDOWS
+	int id;
+#endif
 
+#ifdef NNG_PLATFORM_POSIX
 	// Presumes /tmp.
-
 	(void) snprintf(
 	    rng, sizeof(rng), "%08x%08x", nng_random(), nng_random());
 	snprintf(addr1, sizeof(addr1), "ipc:///tmp/%s", rng);
 	snprintf(addr2, sizeof(addr2), "unix:///tmp/%s", rng);
+	a1 = addr1;
+	a2 = addr2;
+#else
+	NUTS_ADDR(a1, "ipc");
+	NUTS_ASSERT(strlen(a1) <=
+	    sizeof(addr2) - strlen("unix://") + strlen("ipc://"));
+	(void) snprintf(
+	    addr2, sizeof(addr2), "unix://%s", a1 + strlen("ipc://"));
+	a2 = addr2;
+#endif
 
 	NUTS_OPEN(s1);
 	NUTS_OPEN(s2);
@@ -358,8 +741,8 @@ test_unix_alias(void)
 	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_SENDTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_RECVTIMEO, 1000));
-	NUTS_PASS(nng_listen(s1, addr1, NULL, 0));
-	NUTS_PASS(nng_dial(s2, addr2, NULL, 0));
+	NUTS_PASS(nng_listen(s1, a1, NULL, 0));
+	NUTS_PASS(nng_dial(s2, a2, NULL, 0));
 
 	// first send the ping
 	NUTS_SEND(s1, "ping");
@@ -368,15 +751,54 @@ test_unix_alias(void)
 	NUTS_TRUE(nng_msg_len(msg) == 5);
 	NUTS_MATCH(nng_msg_body(msg), "ping");
 	p = nng_msg_get_pipe(msg);
-	NUTS_PASS(nng_pipe_get_addr(p, NNG_OPT_REMADDR, &sa1));
-	NUTS_PASS(nng_pipe_get_addr(p, NNG_OPT_REMADDR, &sa2));
+	NUTS_PASS(nng_pipe_peer_addr(p, &sa1));
+	NUTS_PASS(nng_pipe_self_addr(p, &sa2));
 	NUTS_TRUE(sa1.s_family == sa2.s_family);
 	NUTS_TRUE(sa1.s_family == NNG_AF_IPC);
 	NUTS_MATCH(sa1.s_ipc.sa_path, sa2.s_ipc.sa_path);
+#ifdef NNG_PLATFORM_WINDOWS
+	NUTS_PASS(nng_pipe_get_int(p, NNG_OPT_PEER_PID, &id));
+	NUTS_TRUE(id == (int) GetCurrentProcessId());
+#endif
 	nng_msg_free(msg);
+
+#ifdef NNG_PLATFORM_WINDOWS
+	NUTS_SEND(s2, "pong");
+	NUTS_PASS(nng_recvmsg(s1, &msg, 0));
+	p = nng_msg_get_pipe(msg);
+	NUTS_PASS(nng_pipe_get_int(p, NNG_OPT_PEER_PID, &id));
+	NUTS_TRUE(id == (int) GetCurrentProcessId());
+	nng_msg_free(msg);
+#endif
 
 	NUTS_CLOSE(s1);
 	NUTS_CLOSE(s2);
+#else
+	NUTS_SKIP("No UNIX socket support.");
+#endif
+}
+
+void
+test_winpipe_scheme(void)
+{
+#ifdef NNG_PLATFORM_WINDOWS
+	nng_socket s1;
+	nng_socket s2;
+	char      *addr;
+
+	NUTS_ADDR(addr, "winpipe");
+	NUTS_OPEN(s1);
+	NUTS_OPEN(s2);
+	NUTS_PASS(nng_socket_set_ms(s1, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(s2, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_listen(s1, addr, NULL, 0));
+	NUTS_PASS(nng_dial(s2, addr, NULL, 0));
+	NUTS_SEND(s1, "ping");
+	NUTS_RECV(s2, "ping");
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s2);
+#else
+	NUTS_SKIP("Not Windows.");
 #endif
 }
 
@@ -389,7 +811,7 @@ test_ipc_pipe_peer(void)
 	nng_socket s0, s1;
 	nng_msg   *msg;
 	nng_pipe   p;
-	uint64_t   id;
+	int        id;
 	char      *addr;
 
 	NUTS_ADDR(addr, "ipc");
@@ -408,43 +830,81 @@ test_ipc_pipe_peer(void)
 	p = nng_msg_get_pipe(msg);
 	NUTS_ASSERT(nng_pipe_id(p) != -1);
 #if defined(NNG_PLATFORM_DARWIN) || defined(NNG_PLATFORM_LINUX)
-	NUTS_PASS(nng_pipe_get_uint64(p, NNG_OPT_PEER_PID, &id));
-	NUTS_ASSERT(id == (uint64_t) getpid());
+	NUTS_PASS(nng_pipe_get_int(p, NNG_OPT_PEER_PID, &id));
+	NUTS_ASSERT(id == (int) getpid());
 #endif
 #if defined(NNG_PLATFORM_DARWIN) || defined(NNG_PLATFORM_LINUX)
-	NUTS_PASS(nng_pipe_get_uint64(p, NNG_OPT_PEER_UID, &id));
-	NUTS_ASSERT(id == (uint64_t) getuid());
+	NUTS_PASS(nng_pipe_get_int(p, NNG_OPT_PEER_UID, &id));
+	NUTS_ASSERT(id == (int) getuid());
 #endif
 #if defined(NNG_PLATFORM_DARWIN) || defined(NNG_PLATFORM_LINUX)
-	NUTS_PASS(nng_pipe_get_uint64(p, NNG_OPT_PEER_GID, &id));
-	NUTS_ASSERT(id == (uint64_t) getgid());
+	NUTS_PASS(nng_pipe_get_int(p, NNG_OPT_PEER_GID, &id));
+	NUTS_ASSERT(id == (int) getgid());
 #endif
 #if defined(NNG_PLATFORM_SUNOS)
-	NUTS_PASS(nng_pipe_get_uint64(p, NNG_OPT_PEER_ZONEID, &id));
-	NUTS_ASSERT(id == (uint64_t) getzoneid());
+	NUTS_PASS(nng_pipe_get_int(p, NNG_OPT_PEER_ZONEID, &id));
+	NUTS_ASSERT(id == (int) getzoneid());
 #else
-	NUTS_FAIL(
-	    nng_pipe_get_uint64(p, NNG_OPT_PEER_ZONEID, &id), NNG_ENOTSUP);
+	NUTS_FAIL(nng_pipe_get_int(p, NNG_OPT_PEER_ZONEID, &id), NNG_ENOTSUP);
 #endif
 
 	nng_msg_free(msg);
 	NUTS_CLOSE(s0);
 	NUTS_CLOSE(s1);
+#else
+	NUTS_SKIP("Not POSIX.");
 #endif // NNG_PLATFORM_POSIX
 }
 
+void
+test_ipc_security_descriptor(void)
+{
+	nng_socket   s;
+	nng_listener l;
+	char        *addr;
+
+	NUTS_ADDR(addr, "ipc");
+	NUTS_OPEN(s);
+	NUTS_PASS(nng_listener_create(&l, s, addr));
+#if defined(NNG_PLATFORM_WINDOWS) && !defined(NNG_HAVE_UNIX_SOCKETS)
+	NUTS_FAIL(nng_listener_set_security_descriptor(l, addr), NNG_EINVAL);
+#else
+	NUTS_FAIL(nng_listener_set_security_descriptor(l, addr), NNG_ENOTSUP);
+#endif
+	NUTS_CLOSE(s);
+}
+
 TEST_LIST = {
+#if defined(NNG_PLATFORM_WINDOWS) && !defined(NNG_HAVE_UNIX_SOCKETS)
+	{ "ipc unavailable", test_ipc_unavailable },
+	{ "ipc winpipe scheme", test_winpipe_scheme },
+#else
 	{ "ipc path too long", test_path_too_long },
 	{ "ipc dialer perms", test_ipc_dialer_perms },
 	{ "ipc dialer props", test_ipc_dialer_properties },
 	{ "ipc listener perms", test_ipc_listener_perms },
+	{ "ipc listener owner group", test_ipc_listener_owner_group },
 	{ "ipc listener props", test_ipc_listener_properties },
+	{ "ipc ping pong", test_ipc_ping_pong },
+	{ "ipc ping pong many", test_ipc_ping_pong_many },
+	{ "ipc huge msg", test_ipc_huge_msg },
 	{ "ipc recv max", test_ipc_recv_max },
+	{ "ipc connect refused", test_ipc_connect_refused },
+	{ "ipc connect blocking", test_ipc_connect_blocking },
+	{ "ipc connect blocking accept", test_ipc_connect_blocking_accept },
+	{ "ipc listen cleanup stale", test_ipc_listener_clean_stale },
+	{ "ipc listen duplicate", test_ipc_listen_duplicate },
+	{ "ipc canceled connection output", test_ipc_canceled_conn_output },
+	{ "unix listen duplicate", test_unix_listener_duplicate },
+	{ "ipc listen accept cancel", test_ipc_listen_accept_cancel },
 	{ "ipc abstract sockets", test_abstract_sockets },
-	{ "ipc abstract auto bind", test_abstract_auto_bind },
+	{ "ipc abstract auto-bind", test_abstract_autobind },
 	{ "ipc abstract name too long", test_abstract_too_long },
 	{ "ipc abstract embedded null", test_abstract_null },
-	{ "ipc unix alias", test_unix_alias },
+	{ "ipc unix scheme", test_unix_scheme },
+	{ "ipc winpipe scheme", test_winpipe_scheme },
 	{ "ipc peer id", test_ipc_pipe_peer },
+	{ "ipc security descriptor", test_ipc_security_descriptor },
+#endif
 	{ NULL, NULL },
 };

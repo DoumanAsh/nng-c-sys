@@ -1,5 +1,5 @@
 //
-// Copyright 2020 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -7,29 +7,31 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include "nng/nng.h"
-#include <nuts.h>
+#include "../../../testing/nuts.h"
+
+#define REP0_SELF 0x31
+#define REP0_PEER 0x30
+#define REP0_SELF_NAME "rep"
+#define REP0_PEER_NAME "req"
 
 static void
 test_rep_identity(void)
 {
-	nng_socket s;
-	int        p1, p2;
-	char      *n1;
-	char      *n2;
+	nng_socket  s;
+	uint16_t    p1, p2;
+	const char *n1;
+	const char *n2;
 
 	NUTS_PASS(nng_rep0_open(&s));
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PROTO, &p1));
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PEER, &p2));
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PROTONAME, &n1));
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PEERNAME, &n2));
+	NUTS_PASS(nng_socket_proto_id(s, &p1));
+	NUTS_PASS(nng_socket_peer_id(s, &p2));
+	NUTS_PASS(nng_socket_proto_name(s, &n1));
+	NUTS_PASS(nng_socket_peer_name(s, &n2));
 	NUTS_CLOSE(s);
-	NUTS_TRUE(p1 == NNG_REP0_SELF);
-	NUTS_TRUE(p2 == NNG_REP0_PEER);
-	NUTS_MATCH(n1, NNG_REP0_SELF_NAME);
-	NUTS_MATCH(n2, NNG_REP0_PEER_NAME);
-	nng_strfree(n1);
-	nng_strfree(n2);
+	NUTS_TRUE(p1 == REP0_SELF);
+	NUTS_TRUE(p2 == REP0_PEER);
+	NUTS_MATCH(n1, REP0_SELF_NAME);
+	NUTS_MATCH(n2, REP0_PEER_NAME);
 }
 
 void
@@ -54,7 +56,7 @@ test_rep_poll_writeable(void)
 
 	NUTS_PASS(nng_req0_open(&req));
 	NUTS_PASS(nng_rep0_open(&rep));
-	NUTS_PASS(nng_socket_get_int(rep, NNG_OPT_SENDFD, &fd));
+	NUTS_PASS(nng_socket_get_send_poll_fd(rep, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// Not writable before connect.
@@ -91,7 +93,7 @@ test_rep_poll_readable(void)
 
 	NUTS_PASS(nng_req0_open(&req));
 	NUTS_PASS(nng_rep0_open(&rep));
-	NUTS_PASS(nng_socket_get_int(rep, NNG_OPT_RECVFD, &fd));
+	NUTS_PASS(nng_socket_get_recv_poll_fd(rep, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// Not readable if not connected!
@@ -120,27 +122,12 @@ test_rep_poll_readable(void)
 }
 
 void
-test_rep_context_no_poll(void)
-{
-	int        fd;
-	nng_socket req;
-	nng_ctx    ctx;
-
-	NUTS_PASS(nng_rep0_open(&req));
-	NUTS_PASS(nng_ctx_open(&ctx, req));
-	NUTS_FAIL(nng_ctx_get_int(ctx, NNG_OPT_SENDFD, &fd), NNG_ENOTSUP);
-	NUTS_FAIL(nng_ctx_get_int(ctx, NNG_OPT_RECVFD, &fd), NNG_ENOTSUP);
-	NUTS_PASS(nng_ctx_close(ctx));
-	NUTS_CLOSE(req);
-}
-
-void
 test_rep_validate_peer(void)
 {
-	nng_socket s1, s2;
-	nng_stat  *stats;
-	nng_stat  *reject;
-	char      *addr;
+	nng_socket      s1, s2;
+	nng_stat       *stats;
+	const nng_stat *reject;
+	char           *addr;
 
 	NUTS_ADDR(addr, "inproc");
 	NUTS_PASS(nng_rep0_open(&s1));
@@ -175,12 +162,13 @@ test_rep_double_recv(void)
 	NUTS_PASS(nng_aio_alloc(&aio1, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&aio2, NULL, NULL));
 
-	nng_recv_aio(s1, aio1);
-	nng_recv_aio(s1, aio2);
+	nng_socket_recv(s1, aio1);
+	nng_socket_recv(s1, aio2);
 
 	nng_aio_wait(aio2);
 	NUTS_FAIL(nng_aio_result(aio2), NNG_ESTATE);
 	NUTS_CLOSE(s1);
+	nng_aio_wait(aio1);
 	NUTS_FAIL(nng_aio_result(aio1), NNG_ECLOSED);
 	nng_aio_free(aio1);
 	nng_aio_free(aio2);
@@ -195,8 +183,8 @@ test_rep_huge_send(void)
 	nng_msg   *d;
 	nng_aio   *aio;
 
-	NUTS_PASS(nng_rep_open(&rep));
-	NUTS_PASS(nng_req_open(&req));
+	NUTS_PASS(nng_rep0_open(&rep));
+	NUTS_PASS(nng_req0_open(&req));
 	NUTS_PASS(nng_socket_set_ms(rep, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(req, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(rep, NNG_OPT_SENDTIMEO, 1000));
@@ -214,12 +202,12 @@ test_rep_huge_send(void)
 	NUTS_SEND(req, "R");
 	NUTS_RECV(rep, "R");
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(rep, aio);
+	nng_socket_send(rep, aio);
 	nng_aio_wait(aio);
 	NUTS_PASS(nng_aio_result(aio));
 	nng_aio_set_msg(aio, NULL);
 	m = NULL;
-	nng_recv_aio(req, aio);
+	nng_socket_recv(req, aio);
 	nng_aio_wait(aio);
 	NUTS_PASS(nng_aio_result(aio));
 	m = nng_aio_get_msg(aio);
@@ -250,8 +238,8 @@ test_rep_huge_send_socket(void)
 	nng_msg   *d;
 	nng_aio   *aio;
 
-	NUTS_PASS(nng_rep_open(&rep));
-	NUTS_PASS(nng_req_open(&req));
+	NUTS_PASS(nng_rep0_open(&rep));
+	NUTS_PASS(nng_req0_open(&req));
 	NUTS_PASS(nng_socket_set_ms(rep, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(req, NNG_OPT_RECVTIMEO, 1000));
 	NUTS_PASS(nng_socket_set_ms(rep, NNG_OPT_SENDTIMEO, 1000));
@@ -271,12 +259,12 @@ test_rep_huge_send_socket(void)
 	NUTS_SEND(req, "R");
 	NUTS_RECV(rep, "R");
 	nng_aio_set_msg(aio, m);
-	nng_send_aio(rep, aio);
+	nng_socket_send(rep, aio);
 	nng_aio_wait(aio);
 	NUTS_PASS(nng_aio_result(aio));
 	nng_aio_set_msg(aio, NULL);
 	m = NULL;
-	nng_recv_aio(req, aio);
+	nng_socket_recv(req, aio);
 	nng_aio_wait(aio);
 	NUTS_PASS(nng_aio_result(aio));
 	m = nng_aio_get_msg(aio);
@@ -317,13 +305,20 @@ test_rep_close_pipe_before_send(void)
 	NUTS_MARRY(req, rep);
 	NUTS_SEND(req, "test");
 
-	nng_recv_aio(rep, aio1);
+	nng_socket_recv(rep, aio1);
 	nng_aio_wait(aio1);
 	NUTS_PASS(nng_aio_result(aio1));
 	NUTS_TRUE((m = nng_aio_get_msg(aio1)) != NULL);
 	p = nng_msg_get_pipe(m);
 	NUTS_PASS(nng_pipe_close(p));
+	uint64_t end = nuts_clock() + 1000;
+	while (nng_socket_id(nng_pipe_socket(p)) > 0 && nuts_clock() < end) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_TRUE(nng_socket_id(nng_pipe_socket(p)) < 0);
 	NUTS_PASS(nng_sendmsg(rep, m, 0));
+
+	NUTS_STAT(rep, "tx_drop", NNG_UNIT_MESSAGES, 1);
 
 	NUTS_CLOSE(req);
 	NUTS_CLOSE(rep);
@@ -385,6 +380,26 @@ test_rep_ctx_recv_aio_stopped(void)
 	nng_aio_stop(aio);
 	nng_ctx_recv(ctx, aio);
 	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ESTOPPED);
+	NUTS_PASS(nng_ctx_close(ctx));
+	NUTS_CLOSE(rep);
+	nng_aio_free(aio);
+}
+
+void
+test_rep_ctx_recv_aio_canceled(void)
+{
+	nng_socket rep;
+	nng_ctx    ctx;
+	nng_aio   *aio;
+
+	NUTS_PASS(nng_rep0_open(&rep));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	NUTS_PASS(nng_ctx_open(&ctx, rep));
+
+	nng_ctx_recv(ctx, aio);
+	nng_aio_cancel(aio);
+	nng_aio_wait(aio);
 	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
 	NUTS_PASS(nng_ctx_close(ctx));
 	NUTS_CLOSE(rep);
@@ -437,10 +452,10 @@ test_rep_close_pipe_context_send(void)
 	NUTS_PASS(nng_pipe_close(p));
 
 	for (i = 0; i < 100; i++) {
-		int rv;
+		nng_err rv;
 		nng_aio_wait(aio[i]);
 		rv = nng_aio_result(aio[i]);
-		if (rv != 0) {
+		if (rv != NNG_OK) {
 			NUTS_FAIL(rv, NNG_ECLOSED);
 			nng_msg_free(nng_aio_get_msg(aio[i]));
 		}
@@ -493,11 +508,11 @@ test_rep_close_context_send(void)
 
 	// Note that REQ socket is not reading the results.
 	for (i = 0; i < 100; i++) {
-		int rv;
+		nng_err rv;
 		NUTS_PASS(nng_ctx_close(ctx[i]));
 		nng_aio_wait(aio[i]);
 		rv = nng_aio_result(aio[i]);
-		if (rv != 0) {
+		if (rv != NNG_OK) {
 			NUTS_FAIL(rv, NNG_ECLOSED);
 			nng_msg_free(nng_aio_get_msg(aio[i]));
 		}
@@ -522,7 +537,7 @@ test_rep_close_recv(void)
 
 	NUTS_MARRY(req, rep);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
-	nng_recv_aio(rep, aio);
+	nng_socket_recv(rep, aio);
 	NUTS_CLOSE(rep);
 	NUTS_CLOSE(req);
 	nng_aio_wait(aio);
@@ -535,7 +550,7 @@ struct rep_close_recv_cb_state {
 	nng_mtx *mtx;
 	nng_cv  *cv;
 	int      done;
-	int      result;
+	nng_err  result;
 	nng_msg *msg;
 };
 
@@ -571,7 +586,7 @@ test_rep_close_recv_cb(void)
 
 	NUTS_MARRY(req, rep);
 	NUTS_PASS(nng_aio_alloc(&state.aio, rep_close_recv_cb, &state));
-	nng_recv_aio(rep, state.aio);
+	nng_socket_recv(rep, state.aio);
 	NUTS_CLOSE(rep);
 	NUTS_CLOSE(req);
 	nng_mtx_lock(state.mtx);
@@ -684,10 +699,10 @@ test_rep_ctx_send_nonblock2(void)
 	}
 
 	for (int i = 0; i < 10; i++) {
-		int rv;
+		nng_err rv;
 		nng_aio_wait(rep_aio[i]);
 		rv = nng_aio_result(rep_aio[i]);
-		if (rv == 0) {
+		if (rv == NNG_OK) {
 			num_good++;
 		} else {
 			NUTS_FAIL(rv, NNG_ETIMEDOUT);
@@ -754,16 +769,45 @@ test_rep_recv_garbage(void)
 	NUTS_PASS(nng_sendmsg(req, m, 0));
 	NUTS_FAIL(nng_recvmsg(rep, &m, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(rep, "rx_malformed", NNG_UNIT_MESSAGES, 1);
+
+	NUTS_CLOSE(req);
+	NUTS_CLOSE(rep);
+}
+
+static void
+test_rep_ttl_stats(void)
+{
+	nng_socket req, rep;
+	nng_msg   *msg;
+
+	NUTS_PASS(nng_req0_open_raw(&req));
+	NUTS_PASS(nng_rep0_open(&rep));
+	NUTS_PASS(nng_socket_set_int(rep, NNG_OPT_MAXTTL, 1));
+	NUTS_PASS(nng_socket_set_ms(rep, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(req, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_MARRY(req, rep);
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_append_u32(msg, 1));
+	NUTS_PASS(nng_msg_append_u32(msg, 0x80000001u));
+	NUTS_PASS(nng_sendmsg(req, msg, 0));
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_header_append_u32(msg, 0x80000002u));
+	NUTS_PASS(nng_msg_append(msg, "valid", 6));
+	NUTS_PASS(nng_sendmsg(req, msg, 0));
+	NUTS_RECV(rep, "valid");
+	NUTS_STAT(rep, "ttl_drop", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(rep, "rx_malformed", NNG_UNIT_MESSAGES, 0);
 	NUTS_CLOSE(req);
 	NUTS_CLOSE(rep);
 }
 
 NUTS_TESTS = {
+	{ "rep ttl stats", test_rep_ttl_stats },
 	{ "rep identity", test_rep_identity },
 	{ "rep send bad state", test_rep_send_bad_state },
 	{ "rep poll readable", test_rep_poll_readable },
 	{ "rep poll writable", test_rep_poll_writeable },
-	{ "rep context does not poll", test_rep_context_no_poll },
 	{ "rep validate peer", test_rep_validate_peer },
 	{ "rep huge send", test_rep_huge_send },
 	{ "rep huge send socket", test_rep_huge_send_socket },
@@ -772,6 +816,7 @@ NUTS_TESTS = {
 	{ "rep close pipe before send", test_rep_close_pipe_before_send },
 	{ "rep close pipe during send", test_rep_close_pipe_during_send },
 	{ "rep recv aio ctx stopped", test_rep_ctx_recv_aio_stopped },
+	{ "rep recv aio ctx canceled", test_rep_ctx_recv_aio_canceled },
 	{ "rep close pipe context send", test_rep_close_pipe_context_send },
 	{ "rep close context send", test_rep_close_context_send },
 	{ "rep close recv", test_rep_close_recv },

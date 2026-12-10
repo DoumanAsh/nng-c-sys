@@ -1,5 +1,5 @@
 //
-// Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -11,6 +11,7 @@
 // POSIX threads.
 
 #include "core/nng_impl.h"
+#include "nng/nng.h"
 
 #ifdef NNG_PLATFORM_POSIX
 
@@ -33,9 +34,8 @@
 #include <sys/resource.h>
 #endif
 
-static pthread_mutex_t nni_plat_init_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile int    nni_plat_inited    = 0;
-static int             nni_plat_forked    = 0;
+static bool nni_plat_inited = false;
+static bool nni_plat_forked = false;
 
 pthread_condattr_t  nni_cvattr;
 pthread_mutexattr_t nni_mxattr;
@@ -143,6 +143,9 @@ nni_pthread_cond_timedwait(
 void
 nni_plat_mtx_lock(nni_plat_mtx *mtx)
 {
+	if (nni_plat_forked) {
+		nni_panic("nng is not fork-reentrant safe");
+	}
 	nni_pthread_mutex_lock(&mtx->mtx);
 }
 
@@ -150,53 +153,6 @@ void
 nni_plat_mtx_unlock(nni_plat_mtx *mtx)
 {
 	nni_pthread_mutex_unlock(&mtx->mtx);
-}
-
-void
-nni_rwlock_init(nni_rwlock *rwl)
-{
-	while (pthread_rwlock_init(&rwl->rwl, NULL) != 0) {
-		// We must have memory exhaustion -- ENOMEM, or
-		// in some cases EAGAIN.  Wait a bit before we try to
-		// give things a chance to settle down.
-		nni_msleep(10);
-	}
-}
-
-void
-nni_rwlock_fini(nni_rwlock *rwl)
-{
-	int rv;
-	if ((rv = pthread_rwlock_destroy(&rwl->rwl)) != 0) {
-		nni_panic("pthread_rwlock_destroy: %s", strerror(rv));
-	}
-}
-
-void
-nni_rwlock_rdlock(nni_rwlock *rwl)
-{
-	int rv;
-	if ((rv = pthread_rwlock_rdlock(&rwl->rwl)) != 0) {
-		nni_panic("pthread_rwlock_rdlock: %s", strerror(rv));
-	}
-}
-
-void
-nni_rwlock_wrlock(nni_rwlock *rwl)
-{
-	int rv;
-	if ((rv = pthread_rwlock_wrlock(&rwl->rwl)) != 0) {
-		nni_panic("pthread_rwlock_wrlock: %s", strerror(rv));
-	}
-}
-
-void
-nni_rwlock_unlock(nni_rwlock *rwl)
-{
-	int rv;
-	if ((rv = pthread_rwlock_unlock(&rwl->rwl)) != 0) {
-		nni_panic("pthread_rwlock_unlock: %s", strerror(rv));
-	}
 }
 
 void
@@ -208,7 +164,7 @@ nni_plat_cv_init(nni_plat_cv *cv, nni_plat_mtx *mtx)
 	while (pthread_cond_init(&cv->cv, &nni_cvattr) != 0) {
 		nni_msleep(10);
 	}
-	cv->mtx = mtx;
+	cv->mtx = &mtx->mtx;
 }
 
 void
@@ -226,7 +182,7 @@ nni_plat_cv_wake1(nni_plat_cv *cv)
 void
 nni_plat_cv_wait(nni_plat_cv *cv)
 {
-	nni_pthread_cond_wait(&cv->cv, &cv->mtx->mtx);
+	nni_pthread_cond_wait(&cv->cv, cv->mtx);
 }
 
 int
@@ -238,7 +194,7 @@ nni_plat_cv_until(nni_plat_cv *cv, nni_time until)
 	ts.tv_sec  = until / 1000;
 	ts.tv_nsec = (until % 1000) * 1000000;
 
-	return (nni_pthread_cond_timedwait(&cv->cv, &cv->mtx->mtx, &ts));
+	return (nni_pthread_cond_timedwait(&cv->cv, cv->mtx, &ts));
 }
 
 void
@@ -339,39 +295,23 @@ nni_atfork_child(void)
 }
 
 int
-nni_plat_init(int (*helper)(void))
+nni_plat_init(nng_init_params *params)
 {
-	int rv;
+	int rv = NNG_ENOMEM;
 
-	if (nni_plat_forked) {
-		nni_panic("nng is not fork-reentrant safe");
+	if (pthread_mutexattr_init(&nni_mxattr) != 0) {
+		return (rv);
 	}
-	if (nni_plat_inited) {
-		return (0); // fast path
+	if (pthread_condattr_init(&nni_cvattr) != 0) {
+		goto fail_mutexattr;
 	}
-
-	pthread_mutex_lock(&nni_plat_init_lock);
-	if (nni_plat_inited) { // check again under the lock to be sure
-		pthread_mutex_unlock(&nni_plat_init_lock);
-		return (0);
-	}
-
-	if ((pthread_mutexattr_init(&nni_mxattr) != 0) ||
-	    (pthread_condattr_init(&nni_cvattr) != 0) ||
-	    (pthread_attr_init(&nni_thrattr) != 0)) {
-		// Technically this is leaking, but it should never
-		// occur, so really not worried about it.
-		pthread_mutex_unlock(&nni_plat_init_lock);
-		return (NNG_ENOMEM);
+	if (pthread_attr_init(&nni_thrattr) != 0) {
+		goto fail_condattr;
 	}
 
 #if !defined(NNG_USE_GETTIMEOFDAY) && NNG_USE_CLOCKID != CLOCK_REALTIME
 	if (pthread_condattr_setclock(&nni_cvattr, NNG_USE_CLOCKID) != 0) {
-		pthread_mutex_unlock(&nni_plat_init_lock);
-		pthread_mutexattr_destroy(&nni_mxattr);
-		pthread_condattr_destroy(&nni_cvattr);
-		pthread_attr_destroy(&nni_thrattr);
-		return (NNG_ENOMEM);
+		goto fail_thrattr;
 	}
 #endif
 
@@ -381,11 +321,7 @@ nni_plat_init(int (*helper)(void))
 	    (rl.rlim_cur != RLIM_INFINITY) &&
 	    (rl.rlim_cur >= PTHREAD_STACK_MIN) &&
 	    (pthread_attr_setstacksize(&nni_thrattr, rl.rlim_cur) != 0)) {
-		pthread_mutex_unlock(&nni_plat_init_lock);
-		pthread_mutexattr_destroy(&nni_mxattr);
-		pthread_condattr_destroy(&nni_cvattr);
-		pthread_attr_destroy(&nni_thrattr);
-		return (NNG_ENOMEM);
+		goto fail_thrattr;
 	}
 #endif
 
@@ -393,52 +329,47 @@ nni_plat_init(int (*helper)(void))
 	(void) pthread_mutexattr_settype(
 	    &nni_mxattr, PTHREAD_MUTEX_ERRORCHECK);
 
-	if ((rv = nni_posix_pollq_sysinit()) != 0) {
-		pthread_mutex_unlock(&nni_plat_init_lock);
-		pthread_mutexattr_destroy(&nni_mxattr);
-		pthread_condattr_destroy(&nni_cvattr);
-		pthread_attr_destroy(&nni_thrattr);
-		return (rv);
+	if ((rv = nni_posix_pollq_sysinit(params)) != 0) {
+		goto fail_thrattr;
 	}
 
-	if ((rv = nni_posix_resolv_sysinit()) != 0) {
-		pthread_mutex_unlock(&nni_plat_init_lock);
-		nni_posix_pollq_sysfini();
-		pthread_mutexattr_destroy(&nni_mxattr);
-		pthread_condattr_destroy(&nni_cvattr);
-		pthread_attr_destroy(&nni_thrattr);
-		return (rv);
+	if ((rv = nni_posix_resolv_sysinit(params)) != 0) {
+		goto fail_pollq;
 	}
 
-	if (pthread_atfork(NULL, NULL, nni_atfork_child) != 0) {
-		pthread_mutex_unlock(&nni_plat_init_lock);
-		nni_posix_resolv_sysfini();
-		nni_posix_pollq_sysfini();
-		pthread_mutexattr_destroy(&nni_mxattr);
-		pthread_condattr_destroy(&nni_cvattr);
-		pthread_attr_destroy(&nni_thrattr);
-		return (NNG_ENOMEM);
-	}
-	if ((rv = helper()) == 0) {
-		nni_plat_inited = 1;
-	}
-	pthread_mutex_unlock(&nni_plat_init_lock);
+	nni_plat_inited = true;
 
+	// if this fails, its not critical, but it means the user won't get the
+	// benefit of checking for incorrect use-after-fork-in-child behavior.
+	// Since that only can occur if the application developer has made a
+	// gross mistake, and the consequence of that will be a panic anyway,
+	// we just ignore this error.
+	(void) pthread_atfork(NULL, NULL, nni_atfork_child);
+
+	return (0);
+
+fail_pollq:
+	nni_posix_pollq_sysfini();
+fail_thrattr:
+	pthread_attr_destroy(&nni_thrattr);
+fail_condattr:
+	pthread_condattr_destroy(&nni_cvattr);
+fail_mutexattr:
+	pthread_mutexattr_destroy(&nni_mxattr);
 	return (rv);
 }
 
 void
 nni_plat_fini(void)
 {
-	pthread_mutex_lock(&nni_plat_init_lock);
 	if (nni_plat_inited) {
 		nni_posix_resolv_sysfini();
 		nni_posix_pollq_sysfini();
-		pthread_mutexattr_destroy(&nni_mxattr);
-		pthread_condattr_destroy(&nni_cvattr);
-		nni_plat_inited = 0;
 	}
-	pthread_mutex_unlock(&nni_plat_init_lock);
+	pthread_mutexattr_destroy(&nni_mxattr);
+	pthread_condattr_destroy(&nni_cvattr);
+	pthread_attr_destroy(&nni_thrattr);
+	nni_plat_inited = false;
 }
 
 int

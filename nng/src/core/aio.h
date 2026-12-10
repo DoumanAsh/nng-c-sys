@@ -1,5 +1,5 @@
 //
-// Copyright 2023 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -11,13 +11,13 @@
 #ifndef CORE_AIO_H
 #define CORE_AIO_H
 
-#include "core/defs.h"
-#include "core/list.h"
-#include "core/reap.h"
-#include "core/taskq.h"
-#include "core/thread.h"
+#include "defs.h"
+#include "list.h"
+#include "reap.h"
+#include "taskq.h"
+#include "thread.h"
 
-typedef void (*nni_aio_cancel_fn)(nni_aio *, void *, int);
+typedef void (*nni_aio_cancel_fn)(nni_aio *, void *, nng_err);
 
 // nni_aio_init initializes an aio object.  The callback is called with
 // the supplied argument when the operation is complete.  If NULL is
@@ -37,7 +37,7 @@ extern void nni_aio_reap(nni_aio *);
 // is called with the supplied argument when the operation is complete.
 // If NULL is supplied for the callback, then nni_aio_wake is used in its
 // place, and the aio is used for the argument.
-extern int nni_aio_alloc(nni_aio **, nni_cb, void *arg);
+extern nng_err nni_aio_alloc(nni_aio **, nni_cb, void *arg);
 
 // nni_aio_free frees the aio, releasing resources (locks)
 // associated with it. This is safe to call on zeroed memory.
@@ -57,10 +57,9 @@ extern void nni_aio_free_cb(void *aio);
 extern void nni_aio_stop(nni_aio *);
 
 // nni_aio_close closes the aio for further activity. It aborts any in-progress
-// transaction (if it can), and future calls nni_aio_begin or nni_aio_schedule
-// with both result in NNG_ECLOSED. The expectation is that protocols call this
-// for all their aio objects in a stop routine, before calling fini on any of
-// them.
+// transaction (if it can), and future calls nni_aio_start will result in
+// NNG_ECLOSED. The expectation is that protocols call this for all their aio
+// objects in a stop routine, before calling fini on any of them.
 extern void nni_aio_close(nni_aio *);
 
 // nni_set_input sets input parameters on the AIO.  The semantic details
@@ -87,7 +86,7 @@ extern nni_msg *nni_aio_get_msg(nni_aio *);
 // for the operation.  It is only valid to call this when the operation is
 // complete (such as when the callback is executed or after nni_aio_wait
 // is performed).
-extern int nni_aio_result(nni_aio *);
+extern nng_err nni_aio_result(nni_aio *);
 
 // nni_aio_count returns the number of bytes of data transferred, if any.
 // As with nni_aio_result, it is only defined if the I/O operation has
@@ -116,27 +115,23 @@ extern void nni_aio_list_remove(nni_aio *);
 extern int  nni_aio_list_active(nni_aio *);
 
 // nni_aio_finish is called by the provider when an operation is complete.
-extern void nni_aio_finish(nni_aio *, int, size_t);
+extern void nni_aio_finish(nni_aio *, nng_err, size_t);
 // nni_aio_finish_sync is to be called when a synchronous completion is
 // desired.  It is very important that the caller not hold any locks when
 // calling this, but it is useful for chaining completions to minimize
 // context switch overhead during completions.
-extern void nni_aio_finish_sync(nni_aio *, int, size_t);
-extern void nni_aio_finish_error(nni_aio *, int);
+extern void nni_aio_finish_sync(nni_aio *, nng_err, size_t);
+extern void nni_aio_finish_error(nni_aio *, nng_err);
+
+// Receive providers must pass messages to these helpers instead of setting
+// a_msg before finishing, so a stopped completion can discard the message.
 extern void nni_aio_finish_msg(nni_aio *, nni_msg *);
+extern void nni_aio_finish_msg_sync(nni_aio *, nni_msg *);
 
 // nni_aio_abort is used to abort an operation.  Any pending I/O or
 // timeouts are canceled if possible, and the callback will be returned
 // with the indicated result (NNG_ECLOSED or NNG_ECANCELED is recommended.)
-extern void nni_aio_abort(nni_aio *, int rv);
-
-// nni_aio_begin is called by a provider to indicate it is starting the
-// operation, and to check that the aio has not already been marked for
-// teardown.  It returns 0 on success, or NNG_ECANCELED if the aio is being
-// torn down.  (In that case, no operation should be aborted without any
-// call to any other functions on this AIO, most especially not the
-// nng_aio_finish family of functions.)
-extern int nni_aio_begin(nni_aio *);
+extern void nni_aio_abort(nni_aio *, nng_err);
 
 extern void *nni_aio_get_prov_data(nni_aio *);
 extern void  nni_aio_set_prov_data(nni_aio *, void *);
@@ -156,7 +151,7 @@ extern size_t nni_aio_iov_count(nni_aio *);
 // a value <= INT_MAX (typically 0).
 extern bool nni_aio_iov_clamp_len(size_t *len, size_t *count);
 
-extern int nni_aio_set_iov(nni_aio *, unsigned, const nni_iov *);
+extern nng_err nni_aio_set_iov(nni_aio *, unsigned, const nni_iov *);
 
 extern void         nni_aio_set_timeout(nni_aio *, nng_duration);
 extern void         nni_aio_set_expire(nni_aio *, nni_time);
@@ -165,17 +160,28 @@ extern void         nni_aio_get_iov(nni_aio *, unsigned *, nni_iov **);
 extern void         nni_aio_normalize_timeout(nni_aio *, nng_duration);
 extern void         nni_aio_bump_count(nni_aio *, size_t);
 
-// nni_aio_schedule indicates that the AIO has begun, and is scheduled for
-// asynchronous completion. This also starts the expiration timer. Note that
-// prior to this, the aio cannot be canceled.  If the operation has a zero
-// timeout (NNG_FLAG_NONBLOCK) then NNG_ETIMEDOUT is returned.  If the
-// operation has already been canceled, or should not be run, then an error
-// is returned.  (In that case the caller should probably either return an
-// error to its caller, or possibly cause an asynchronous error by calling
-// nni_aio_finish_error on this aio.)
-extern int nni_aio_schedule(nni_aio *, nni_aio_cancel_fn, void *);
+// nni_aio_reset is called by providers before doing any work -- it resets
+// counts other fields to their initial state.  It will not reset the closed
+// state if the aio has been stopped or closed.
+extern void nni_aio_reset(nni_aio *);
+
+// nni_aio_start should be called before any asynchronous operation
+// is filed.  It need not be called for completions that are synchronous
+// at job submission.  It also starts the expiration timer, is the aio
+// has an expiration.  If this returns false, the caller should cease
+// operating with the aio, and simply return.  The callback for the aio
+// will be executed by this function, if one is set, with an error such
+// as NNG_ESTOPPED or NNG_ETIMEDTOUT.  Until this function is called,
+// the operation is not cancelable.
+extern bool nni_aio_start(nni_aio *, nni_aio_cancel_fn, void *);
 
 extern void nni_sleep_aio(nni_duration, nni_aio *);
+
+// nni_aio_skip_callback indicates that the caller would like to not run a
+// callback if the operation can complete synchronously, and instead be
+// notified by having the boolean variable marked true if the operation was
+// completed synchronously.
+extern void nni_aio_skip_callback(nni_aio *, bool *);
 
 // nni_aio_completion_list is used after removing the aio from an
 // active work queue, and keeping them so that the completions can
@@ -199,12 +205,20 @@ extern void nni_aio_completions_run(nni_aio_completions *);
 // appropriate) to the completion list.  This should be done while the
 // appropriate lock is held.  The aio must not be scheduled.
 extern void nni_aio_completions_add(
-    nni_aio_completions *, nni_aio *, int, size_t);
+    nni_aio_completions *, nni_aio *, nng_err, size_t);
 
-extern int  nni_aio_sys_init(void);
-extern void nni_aio_sys_fini(void);
+// Add a receive completion, keeping the message private until finish decides
+// whether to deliver it or discard it after stop.
+extern void nni_aio_completions_add_msg(
+    nni_aio_completions *, nni_aio *, nni_msg *);
+
+extern nng_err nni_aio_sys_init(nng_init_params *);
+extern bool    nni_aio_sys_drain(void);
+extern void    nni_aio_sys_fini(void);
 
 typedef struct nni_aio_expire_q nni_aio_expire_q;
+
+#define NNI_AIO_MAX_IOV 8
 
 // nng_aio is an async I/O handle.  The details of this aio structure
 // are private to the AIO framework.  The structure has the public name
@@ -216,27 +230,41 @@ struct nng_aio {
 	size_t       a_count;      // Bytes transferred (I/O only)
 	nni_time     a_expire;     // Absolute timeout
 	nni_duration a_timeout;    // Relative timeout
-	int          a_result;     // Result code (nng_errno)
+	nng_err      a_result;     // Result code (nng_errno)
 	bool         a_stop;       // Shutting down (no new operations)
 	bool         a_sleep;      // Sleeping with no action
 	bool         a_expire_ok;  // Expire from sleep is ok
 	bool         a_expiring;   // Expiration in progress
 	bool         a_use_expire; // Use expire instead of timeout
-	bool         a_abort;      // Abort the operation.
+	bool         a_abort;      // Task was aborted
+	bool         a_init;       // Initialized this
+	bool         a_stopped; // Debug - start failed because AIO was stopped
+	bool         a_started; // Operation successfully started
+	bool         a_finishing; // Direct completion is preparing its task
 	nni_task     a_task;
 
 	// Read/write operations.
-	nni_iov  a_iov[8];
+	nni_iov  a_iov[NNI_AIO_MAX_IOV];
 	unsigned a_nio;
 
 	// Message operations.
 	nni_msg *a_msg;
+	nni_msg *a_completion_msg; // Deferred receive message
 
 	// Operation inputs & outputs.  Up to 4 inputs and 4 outputs may be
 	// specified.  The semantics of these will vary, and depend on the
 	// specific operation.
 	void *a_inputs[4];
 	void *a_outputs[4];
+
+	// If non-nil, then when the aio is completed, instead of running the
+	// callback, the addressed boolean will be set to true.  This allows
+	// for a caller to process synchronous completions without relying an a
+	// thread dispatch, which can be used to obtain lower latency at the
+	// cost of more complex processing on the part of the consumer.  The
+	// value pointed to must be false before calling starting an operation.
+	// This pointer is cleared by nng_aio_start.
+	bool *a_skipped_callback;
 
 	// Provider-use fields.
 	nni_aio_cancel_fn a_cancel_fn;

@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -15,8 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <nng/args.h>
 #include <nng/nng.h>
-#include <nng/supplemental/util/options.h>
 
 static void die(const char *, ...);
 static int
@@ -32,61 +32,39 @@ typedef int (*open_func)(nng_socket *);
 static open_func open_server = no_open;
 static open_func open_client = no_open;
 
-#if defined(NNG_HAVE_PAIR1)
-#include <nng/protocol/pair1/pair.h>
-#else
+#if !defined(NNG_HAVE_PAIR1)
 #define nng_pair1_open no_open
 #endif
 
-#if defined(NNG_HAVE_PAIR0)
-#include <nng/protocol/pair0/pair.h>
-#else
+#if !defined(NNG_HAVE_PAIR0)
 #define nng_pair0_open no_open
 #endif
 
-#if !defined(NNG_HAVE_PAIR0) && !defined(NNG_HAVE_PAIR1)
-#define nng_pair_open no_open
-#endif
-
-#if defined(NNG_HAVE_REQ0)
-#include <nng/protocol/reqrep0/req.h>
-#else
+#if !defined(NNG_HAVE_REQ0)
 #define nng_req0_open no_open
 #endif
 
-#if defined(NNG_HAVE_REP0)
-#include <nng/protocol/reqrep0/rep.h>
-#else
+#if !defined(NNG_HAVE_REP0)
 #define nng_rep0_open no_open
 #endif
 
-#if defined(NNG_HAVE_BUS0)
-#include <nng/protocol/bus0/bus.h>
-#else
+#if !defined(NNG_HAVE_BUS0)
 #define nng_bus0_open no_open
 #endif
 
-#if defined(NNG_HAVE_PULL0)
-#include <nng/protocol/pipeline0/pull.h>
-#else
+#if !defined(NNG_HAVE_PULL0)
 #define nng_pull0_open no_open
 #endif
 
-#if defined(NNG_HAVE_PUSH0)
-#include <nng/protocol/pipeline0/push.h>
-#else
+#if !defined(NNG_HAVE_PUSH0)
 #define nng_push0_open no_open
 #endif
 
-#if defined(NNG_HAVE_PUB0)
-#include <nng/protocol/pubsub0/pub.h>
-#else
+#if !defined(NNG_HAVE_PUB0)
 #define nng_pub0_open no_open
 #endif
 
-#if defined(NNG_HAVE_SUB0)
-#include <nng/protocol/pubsub0/sub.h>
-#else
+#if !defined(NNG_HAVE_SUB0)
 #define nng_sub0_open no_open
 #endif
 
@@ -102,15 +80,15 @@ enum options {
 };
 
 // These are not universally supported by the variants yet.
-static nng_optspec opts[] = {
-	{ .o_name = "pair1", .o_val = OPT_PAIR1 },
-	{ .o_name = "pair0", .o_val = OPT_PAIR0 },
-	{ .o_name = "reqrep0", .o_val = OPT_REQREP0 },
-	{ .o_name = "bus0", .o_val = OPT_BUS0 },
-	{ .o_name = "pubsub0", .o_val = OPT_PUBSUB0 },
-	{ .o_name = "pipeline0", .o_val = OPT_PIPELINE0 },
-	{ .o_name = "url", .o_val = OPT_URL, .o_arg = true },
-	{ .o_name = NULL, .o_val = 0 },
+static nng_arg_spec opts[] = {
+	{ .a_name = "pair1", .a_val = OPT_PAIR1 },
+	{ .a_name = "pair0", .a_val = OPT_PAIR0 },
+	{ .a_name = "reqrep0", .a_val = OPT_REQREP0 },
+	{ .a_name = "bus0", .a_val = OPT_BUS0 },
+	{ .a_name = "pubsub0", .a_val = OPT_PUBSUB0 },
+	{ .a_name = "pipeline0", .a_val = OPT_PIPELINE0 },
+	{ .a_name = "url", .a_val = OPT_URL, .a_arg = true },
+	{ .a_name = NULL, .a_val = 0 },
 };
 
 static void latency_client(const char *, size_t, int);
@@ -188,6 +166,9 @@ main(int argc, char **argv)
 	open_server = nng_pair0_open;
 	open_client = nng_pair0_open;
 #endif
+
+	nng_init(NULL);
+	atexit(nng_fini);
 
 	// Allow -m <remote_lat> or whatever to override argv[0].
 	if ((argc >= 3) && (strcmp(argv[1], "-m") == 0)) {
@@ -338,7 +319,7 @@ do_inproc_lat(int argc, char **argv)
 	addr = "inproc://latency_test";
 
 	optidx = 0;
-	while ((rv = nng_opts_parse(argc, argv, opts, &val, &arg, &optidx)) ==
+	while ((rv = nng_args_parse(argc, argv, opts, &val, &arg, &optidx)) ==
 	    0) {
 		switch (val) {
 		case OPT_REQREP0:
@@ -400,7 +381,7 @@ do_inproc_thr(int argc, char **argv)
 	char              *addr = "inproc://throughput-test";
 
 	optidx = 0;
-	while ((rv = nng_opts_parse(argc, argv, opts, &val, &arg, &optidx)) ==
+	while ((rv = nng_args_parse(argc, argv, opts, &val, &arg, &optidx)) ==
 	    0) {
 		switch (val) {
 #if 0
@@ -496,7 +477,7 @@ latency_client(const char *addr, size_t msgsize, int trips)
 	end = nng_clock();
 
 	nng_msg_free(msg);
-	nng_close(s);
+	nng_socket_close(s);
 
 	total   = (float) ((end - start)) / 1000;
 	latency = ((float) ((total * 1000000)) / (float) (trips * 2));
@@ -541,7 +522,7 @@ latency_server(const char *addr, size_t msgsize, int trips)
 	// Wait a bit for things to drain... linger should do this.
 	// 100ms ought to be enough.
 	nng_msleep(100);
-	nng_close(s);
+	nng_socket_close(s);
 }
 
 // Our throughput story is quite a mess.  Mostly I think because of the poor
@@ -558,7 +539,7 @@ throughput_server(const char *addr, size_t msgsize, int count)
 	uint64_t   start, end;
 	float      msgpersec, mbps, total;
 
-	if ((rv = nng_pair_open(&s)) != 0) {
+	if ((rv = nng_pair1_open(&s)) != 0) {
 		die("nng_socket: %s", nng_strerror(rv));
 	}
 	rv = nng_socket_set_int(s, NNG_OPT_RECVBUF, 128);
@@ -595,7 +576,7 @@ throughput_server(const char *addr, size_t msgsize, int count)
 	// and wait a bit to make sure it goes out the wire.
 	nng_send(s, "", 0, 0);
 	nng_msleep(200);
-	nng_close(s);
+	nng_socket_close(s);
 	total     = (float) ((end - start)) / 1000;
 	msgpersec = (float) (count) / total;
 	mbps      = (float) (msgpersec * 8 * msgsize) / (1024 * 1024);
@@ -617,7 +598,7 @@ throughput_client(const char *addr, size_t msgsize, int count)
 	// We send one extra zero length message to start the timer.
 	count++;
 
-	if ((rv = nng_pair_open(&s)) != 0) {
+	if ((rv = nng_pair1_open(&s)) != 0) {
 		die("nng_socket: %s", nng_strerror(rv));
 	}
 
@@ -661,5 +642,5 @@ throughput_client(const char *addr, size_t msgsize, int count)
 		nng_msg_free(msg);
 	}
 
-	nng_close(s);
+	nng_socket_close(s);
 }

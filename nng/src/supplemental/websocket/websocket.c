@@ -1,5 +1,5 @@
 //
-// Copyright 2023 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 // Copyright 2019 Devolutions <info@devolutions.net>
 //
@@ -13,17 +13,33 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "core/nng_impl.h"
-#include "supplemental/base64/base64.h"
-#include "supplemental/http/http_api.h"
-#include "supplemental/sha1/sha1.h"
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__aarch64__)
+#include <arm_neon.h>
+#define NNI_WS_HAVE_NEON 1
+#elif (defined(__clang__) || defined(__GNUC__)) && defined(__SSE2__) && \
+    (defined(__x86_64__) || defined(_M_X64))
+#include <emmintrin.h>
+#define NNI_WS_HAVE_SSE2 1
+#endif
 
-#include <nng/transport/ws/websocket.h>
+#include "../../core/aio.h"
+#include "../../core/defs.h"
+#include "../../core/message.h"
+#include "../../core/options.h"
+#include "../../core/platform.h"
+#include "../../core/reap.h"
+#include "../../core/stream.h"
+#include "../../core/strs.h"
+#include "../../core/url.h"
+#include "../../supplemental/http/http_api.h"
 
+#include "base64.h"
+#include "nng/nng.h"
+#include "sha1.h"
 #include "websocket.h"
 
 // This should be removed or handled differently in the future.
-typedef int (*nni_ws_listen_hook)(void *, nng_http_req *, nng_http_res *);
+typedef int (*nni_ws_listen_hook)(void *, nng_http *);
 
 // We have chosen to be a bit more stringent in the size of the frames that
 // we send, while we more generously allow larger incoming frames.  These
@@ -31,6 +47,7 @@ typedef int (*nni_ws_listen_hook)(void *, nng_http_req *, nng_http_res *);
 #define WS_DEF_RECVMAX (1U << 20)    // 1MB Message limit (message mode only)
 #define WS_DEF_MAXRXFRAME (1U << 20) // 1MB Frame size (recv)
 #define WS_DEF_MAXTXFRAME (1U << 16) // 64KB Frame size (send)
+#define WS_MAX_REDIRECTS 10
 
 #ifndef WS_DEF_MAXFRAMES
 #define WS_DEF_MAXFRAMES (1 << 12) // 4K frames in a single message
@@ -61,31 +78,51 @@ struct nni_ws {
 	bool             inmsg;
 	bool             send_text;
 	bool             recv_text;
+	bool             recv_res;
+	bool             client_owned;
+	bool             send_headers;
+	unsigned         redirects;
 	nni_mtx          mtx;
 	nni_list         sendq;
 	nni_list         recvq;
 	nni_list         txq;
 	nni_list         rxq;
-	int 		 rxq_len;
+	int              rxq_len;
 	size_t           rxq_size;
 	ws_frame        *txframe;
 	ws_frame        *rxframe;
-	nni_aio         *txaio; // physical aios
-	nni_aio         *rxaio;
-	nni_aio         *closeaio; // used for lingering/draining close
-	nni_aio         *httpaio;
-	nni_aio         *connaio; // connect aio
+	nni_aio          txaio; // physical aios
+	nni_aio          rxaio;
+	nni_aio          closeaio; // used for lingering/draining close
+	nni_aio          httpaio;
+	nni_aio          connaio; // connect aio
 	nni_aio         *useraio; // user aio, during HTTP negotiation
-	nni_http_conn   *http;
-	nni_http_req    *req;
-	nni_http_res    *res;
-	char            *reqhdrs;
-	char            *reshdrs;
+	nng_http        *http;
+	nng_http_client *client;
+	nng_stream      *stream;
+	nng_url         *url;
 	size_t           maxframe;
 	size_t           fragsize;
 	size_t           recvmax; // largest message size
 	nni_ws_listener *listener;
 	nni_ws_dialer   *dialer;
+	char             keybuf[29]; // key on client, accept on server
+	struct {
+		nni_http_header connection;
+		nni_http_header upgrade;
+		nni_http_header wsaccept;
+		nni_http_header wskey;
+		nni_http_header wsproto;
+		nni_http_header wsversion;
+	} hdrs;
+
+	// these fields are for header iteration
+	const char *curhdrkey;
+	const char *curhdrval;
+	void       *nexthdr;
+#ifdef NNG_TEST_LIB
+	nni_atomic_int *test_free_count;
+#endif
 };
 
 struct nni_ws_listener {
@@ -100,6 +137,7 @@ struct nni_ws_listener {
 	nng_url            *url;
 	bool                started;
 	bool                closed;
+	bool                tree;
 	bool                isstream;
 	bool                send_text;
 	bool                recv_text;
@@ -110,6 +148,10 @@ struct nni_ws_listener {
 	size_t              maxframe;
 	size_t              fragsize;
 	size_t              recvmax; // largest message size
+#ifdef NNG_TEST_LIB
+	nni_aio        *test_stop_wait;
+	nni_atomic_int *test_free_count;
+#endif
 };
 
 // The dialer tracks user aios in two lists. The first list is for aios
@@ -132,6 +174,9 @@ struct nni_ws_dialer {
 	bool              isstream;
 	bool              send_text;
 	bool              recv_text;
+	bool              follow_redirects;
+	bool              bound;
+	nng_sockaddr      bindaddr;
 	nni_list          headers; // request headers
 	size_t            maxframe;
 	size_t            fragsize;
@@ -182,12 +227,14 @@ static void ws_read_cb(void *);
 static void ws_write_cb(void *);
 static void ws_close_error(nni_ws *ws, uint16_t code);
 
-static void ws_str_free(void *);
-static void ws_str_close(void *);
-static void ws_str_send(void *, nng_aio *);
-static void ws_str_recv(void *, nng_aio *);
-static int  ws_str_get(void *, const char *, void *, size_t *, nni_type);
-static int  ws_str_set(void *, const char *, const void *, size_t, nni_type);
+static void    ws_str_free(void *);
+static void    ws_str_close(void *);
+static void    ws_str_send(void *, nng_aio *);
+static void    ws_str_recv(void *, nng_aio *);
+static nng_err ws_str_get(void *, const char *, void *, size_t *, nni_type);
+static nng_err ws_str_peer_cert(void *, nng_tls_cert **);
+static const nng_sockaddr *ws_str_self_addr(void *);
+static const nng_sockaddr *ws_str_peer_addr(void *);
 
 static void ws_listener_close(void *);
 static void ws_listener_free(void *);
@@ -195,7 +242,7 @@ static void ws_listener_free(void *);
 static int
 ws_check_string(const void *v, size_t sz, nni_opt_type t)
 {
-	if ((t != NNI_TYPE_OPAQUE) && (t != NNI_TYPE_STRING)) {
+	if (t != NNI_TYPE_STRING) {
 		return (NNG_EBADTYPE);
 	}
 	if (nni_strnlen(v, sz) >= sz) {
@@ -242,64 +289,6 @@ static int
 ws_set_header(nni_list *l, const char *n, const char *v)
 {
 	return (ws_set_header_ext(l, n, v, true));
-}
-
-static int
-ws_set_headers(nni_list *l, const char *str)
-{
-	char  *dupstr;
-	size_t duplen;
-	char  *n;
-	char  *v;
-	char  *nl;
-	int    rv;
-
-	if ((dupstr = nni_strdup(str)) == NULL) {
-		return (NNG_ENOMEM);
-	}
-	duplen = strlen(dupstr) + 1; // so we can free it later
-
-	n = dupstr;
-	for (;;) {
-		if ((v = strchr(n, ':')) == NULL) {
-			// Note that this also means that if
-			// a bare word is present, we ignore it.
-			break;
-		}
-		*v = '\0';
-		v++;
-		while (*v == ' ') {
-			// Skip leading whitespace.  Not strictly
-			// necessary, but still a good idea.
-			v++;
-		}
-		nl = v;
-		// Find the end of the line -- should be CRLF, but can
-		// also be unterminated or just LF if user
-		while ((*nl != '\0') && (*nl != '\r') && (*nl != '\n')) {
-			nl++;
-		}
-		while ((*nl == '\r') || (*nl == '\n')) {
-			*nl = '\0';
-			nl++;
-		}
-
-		// Note that this can lead to a partial failure.  As this
-		// is most likely ENOMEM, don't worry too much about it.
-		// This method does *not* eliminate duplicates.
-		if ((rv = ws_set_header_ext(l, n, v, false)) != 0) {
-			goto done;
-		}
-
-		// Advance to the next name.
-		n = nl;
-	}
-
-	rv = 0;
-
-done:
-	nni_free(dupstr, duplen);
-	return (rv);
 }
 
 // This looks, case independently for a word in a list, which is either
@@ -362,6 +351,70 @@ ws_frame_fini(ws_frame *frame)
 }
 
 static void
+ws_apply_mask(uint8_t *buf, size_t len, const uint8_t mask[4])
+{
+	uint32_t mask32;
+
+	// Loading the mask through memcpy makes its byte order match the
+	// buffer on both little- and big-endian hosts, without requiring
+	// aligned accesses.
+	memcpy(&mask32, mask, sizeof(mask32));
+
+#if defined(NNI_WS_HAVE_NEON)
+	// NEON is mandatory in AArch64.
+	{
+		const uint32x4_t mask128 = vdupq_n_u32(mask32);
+		while (len >= sizeof(uint8x16_t)) {
+			uint8x16_t word = vld1q_u8(buf);
+			vst1q_u8(buf,
+			    veorq_u8(word, vreinterpretq_u8_u32(mask128)));
+			buf += sizeof(uint8x16_t);
+			len -= sizeof(uint8x16_t);
+		}
+	}
+#elif defined(NNI_WS_HAVE_SSE2)
+	// SSE2 is mandatory in the x86-64 architecture.
+	{
+		const __m128i mask128 = _mm_set1_epi32((int) mask32);
+		while (len >= sizeof(__m128i)) {
+			__m128i word = _mm_loadu_si128((const __m128i *) buf);
+			_mm_storeu_si128(
+			    (__m128i *) buf, _mm_xor_si128(word, mask128));
+			buf += sizeof(__m128i);
+			len -= sizeof(__m128i);
+		}
+	}
+#endif
+
+#if SIZE_MAX > UINT32_MAX
+	{
+		const uint64_t mask64 = ((uint64_t) mask32 << 32u) | mask32;
+		while (len >= sizeof(mask64)) {
+			uint64_t word;
+			memcpy(&word, buf, sizeof(word));
+			word ^= mask64;
+			memcpy(buf, &word, sizeof(word));
+			buf += sizeof(word);
+			len -= sizeof(word);
+		}
+	}
+#endif
+
+	while (len >= sizeof(mask32)) {
+		uint32_t word;
+		memcpy(&word, buf, sizeof(word));
+		word ^= mask32;
+		memcpy(buf, &word, sizeof(word));
+		buf += sizeof(word);
+		len -= sizeof(word);
+	}
+
+	for (size_t i = 0; i < len; i++) {
+		buf[i] ^= mask[i];
+	}
+}
+
+static void
 ws_mask_frame(ws_frame *frame)
 {
 	uint32_t r;
@@ -371,9 +424,7 @@ ws_mask_frame(ws_frame *frame)
 	}
 	r = nni_random();
 	NNI_PUT32(frame->mask, r);
-	for (size_t i = 0; i < frame->len; i++) {
-		frame->buf[i] ^= frame->mask[i % 4];
-	}
+	ws_apply_mask(frame->buf, frame->len, frame->mask);
 	memcpy(frame->head + frame->hlen, frame->mask, 4);
 	frame->hlen += 4;
 	frame->head[1] |= 0x80; // set masked bit
@@ -387,9 +438,7 @@ ws_unmask_frame(ws_frame *frame)
 	if (!frame->masked) {
 		return;
 	}
-	for (size_t i = 0; i < frame->len; i++) {
-		frame->buf[i] ^= frame->mask[i % 4];
-	}
+	ws_apply_mask(frame->buf, frame->len, frame->mask);
 	frame->hlen -= 4;
 	frame->head[1] &= 0x7f; // clear masked bit
 	frame->masked = false;
@@ -528,15 +577,15 @@ ws_close_cb(void *arg)
 	nni_ws   *ws = arg;
 	ws_frame *frame;
 
-	nni_aio_close(ws->txaio);
-	nni_aio_close(ws->rxaio);
-	nni_aio_close(ws->httpaio);
+	nni_aio_close(&ws->txaio);
+	nni_aio_close(&ws->rxaio);
+	nni_aio_close(&ws->httpaio);
 
 	// Either we sent a close frame, or we didn't.  Either way,
 	// we are done, and its time to abort everything else.
 	nni_mtx_lock(&ws->mtx);
 
-	nni_http_conn_close(ws->http);
+	nng_stream_close(ws->stream);
 
 	while ((frame = nni_list_first(&ws->txq)) != NULL) {
 		nni_list_remove(&ws->txq, frame);
@@ -569,8 +618,8 @@ ws_close(nni_ws *ws, uint16_t code)
 	// pending connect request.
 	if (!ws->closed) {
 		// ABORT connection negotiation.
-		nni_aio_close(ws->connaio);
-		nni_aio_close(ws->httpaio);
+		nni_aio_close(&ws->connaio);
+		nni_aio_close(&ws->httpaio);
 		ws_send_close(ws, code);
 	}
 }
@@ -602,12 +651,12 @@ ws_start_write(nni_ws *ws)
 		iov[1].iov_len = frame->len;
 		iov[1].iov_buf = frame->buf;
 	}
-	nni_aio_set_iov(ws->txaio, niov, iov);
-	nni_http_write_full(ws->http, ws->txaio);
+	nni_aio_set_iov(&ws->txaio, niov, iov);
+	nng_stream_send(ws->stream, &ws->txaio);
 }
 
 static void
-ws_cancel_close(nni_aio *aio, void *arg, int rv)
+ws_cancel_close(nni_aio *aio, void *arg, nng_err rv)
 {
 	nni_ws *ws = arg;
 	nni_mtx_lock(&ws->mtx);
@@ -624,7 +673,7 @@ ws_write_cb(void *arg)
 	nni_ws   *ws = arg;
 	ws_frame *frame;
 	nni_aio  *aio;
-	int       rv;
+	nng_err   rv;
 
 	nni_mtx_lock(&ws->mtx);
 
@@ -632,12 +681,35 @@ ws_write_cb(void *arg)
 		nni_mtx_unlock(&ws->mtx);
 		return;
 	}
+	aio = frame->aio;
+	if ((rv = nni_aio_result(&ws->txaio)) != NNG_OK) {
+		// if tx fails, we can't send a close frame either
+		// we expect the caller to just close this connection
+		ws->txframe = NULL;
+		frame->aio  = NULL;
+		if (aio != NULL) {
+			nni_aio_list_remove(aio);
+			nni_aio_finish_error(aio, rv);
+		}
+		ws_frame_fini(frame);
+		ws->closed = true;
+		nng_stream_close(ws->stream);
+		nni_mtx_unlock(&ws->mtx);
+		return;
+	}
+
+	nni_aio_iov_advance(&ws->txaio, nni_aio_count(&ws->txaio));
+	if (nni_aio_iov_count(&ws->txaio) != 0) {
+		nng_stream_send(ws->stream, &ws->txaio);
+		nni_mtx_unlock(&ws->mtx);
+		return;
+	}
+
 	ws->txframe = NULL;
 
 	if (frame->op == WS_CLOSE) {
 		// If this was a close frame, we are done.
 		// No other messages may succeed..
-		ws->txframe = NULL;
 		ws_frame_fini(frame);
 		while ((frame = nni_list_first(&ws->txq)) != NULL) {
 			nni_list_remove(&ws->txq, frame);
@@ -648,28 +720,10 @@ ws_write_cb(void *arg)
 				ws_frame_fini(frame);
 			}
 		}
-		if (ws->peer_closed) {
-			if (ws->wclose) { // could assert this?
-				ws->wclose = false;
-				nni_aio_finish(ws->closeaio, 0, 0);
-			}
+		if (ws->peer_closed && ws->wclose) {
+			ws->wclose = false;
+			nni_aio_finish(&ws->closeaio, 0, 0);
 		}
-		nni_mtx_unlock(&ws->mtx);
-		return;
-	}
-
-	aio = frame->aio;
-	if ((rv = nni_aio_result(ws->txaio)) != 0) {
-		// if tx fails, we can't send a close frame either
-		// we expect the caller to just close this connection
-		frame->aio = NULL;
-		if (aio != NULL) {
-			nni_aio_list_remove(aio);
-			nni_aio_finish_error(aio, rv);
-		}
-		ws_frame_fini(frame);
-		ws->closed = true;
-		nni_http_conn_close(ws->http);
 		nni_mtx_unlock(&ws->mtx);
 		return;
 	}
@@ -713,7 +767,7 @@ ws_write_cb(void *arg)
 }
 
 static void
-ws_write_cancel(nni_aio *aio, void *arg, int rv)
+ws_write_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
 	nni_ws   *ws = arg;
 	ws_frame *frame;
@@ -727,7 +781,7 @@ ws_write_cancel(nni_aio *aio, void *arg, int rv)
 	}
 	frame = nni_aio_get_prov_data(aio);
 	if (frame == ws->txframe) {
-		nni_aio_abort(ws->txaio, rv);
+		nni_aio_abort(&ws->txaio, rv);
 		// We will wait for callback on the txaio to finish aio.
 	} else {
 		// If scheduled, just need to remove node and complete it.
@@ -746,7 +800,7 @@ ws_send_close(nni_ws *ws, uint16_t code)
 	ws_frame *frame;
 	uint8_t   buf[sizeof(uint16_t)];
 	int       rv;
-	nni_aio  *aio;
+	nni_aio  *aio = &ws->closeaio;
 
 	NNI_PUT16(buf, code);
 
@@ -754,11 +808,8 @@ ws_send_close(nni_ws *ws, uint16_t code)
 		return;
 	}
 	ws->closed = true;
-	aio        = ws->closeaio;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
+	nni_aio_reset(aio);
 	ws->wclose = true;
 	rv = ws_msg_init_control(&frame, ws, WS_CLOSE, buf, sizeof(buf));
 	if (rv != 0) {
@@ -766,9 +817,8 @@ ws_send_close(nni_ws *ws, uint16_t code)
 		nni_aio_finish_error(aio, rv);
 		return;
 	}
-	if ((rv = nni_aio_schedule(aio, ws_cancel_close, ws)) != 0) {
+	if (!nni_aio_start(aio, ws_cancel_close, ws)) {
 		ws->wclose = false;
-		nni_aio_finish_error(aio, rv);
 		ws_frame_fini(frame);
 		return;
 	}
@@ -827,11 +877,11 @@ ws_start_read(nni_ws *ws)
 	frame->len  = 0;
 	ws->rxframe = frame;
 
-	aio         = ws->rxaio;
+	aio         = &ws->rxaio;
 	iov.iov_len = 2; // We want the first two bytes.
 	iov.iov_buf = frame->head;
 	nni_aio_set_iov(aio, 1, &iov);
-	nni_http_read_full(ws->http, aio);
+	nng_stream_recv(ws->stream, aio);
 }
 
 static void
@@ -935,9 +985,7 @@ ws_read_finish_msg(nni_ws *ws)
 		ws_frame_fini(frame);
 	}
 
-	nni_aio_set_msg(aio, msg);
-	nni_aio_bump_count(aio, nni_msg_len(msg));
-	nni_aio_finish(aio, 0, nni_msg_len(msg));
+	nni_aio_finish_msg(aio, msg);
 }
 
 static void
@@ -966,7 +1014,7 @@ ws_read_frame_cb(nni_ws *ws, ws_frame *frame)
 			return;
 		}
 		if (frame->final) {
-			ws->inmsg = false;
+			ws->inmsg    = false;
 			message_done = true;
 		}
 		ws->rxframe = NULL;
@@ -983,6 +1031,7 @@ ws_read_frame_cb(nni_ws *ws, ws_frame *frame)
 		if (!ws->recv_text) {
 			// No support for text mode at present.
 			ws_close(ws, WS_CLOSE_UNSUPP_FORMAT);
+			return;
 		}
 		// FALLTHROUGH
 	case WS_BINARY:
@@ -995,7 +1044,7 @@ ws_read_frame_cb(nni_ws *ws, ws_frame *frame)
 		} else {
 			message_done = true;
 		}
-		ws->rxframe = NULL;
+		ws->rxframe  = NULL;
 		ws->rxq_size = frame->len;
 		ws->rxq_len++;
 		NNI_ASSERT(ws->rxq_len == 1);
@@ -1027,7 +1076,7 @@ ws_read_frame_cb(nni_ws *ws, ws_frame *frame)
 			ws_close(ws, WS_CLOSE_NORMAL_CLOSE);
 		} else {
 			ws->wclose = false;
-			nni_aio_finish(ws->closeaio, 0, 0);
+			nni_aio_finish(&ws->closeaio, 0, 0);
 		}
 		return;
 	default:
@@ -1046,7 +1095,7 @@ static void
 ws_read_cb(void *arg)
 {
 	nni_ws   *ws  = arg;
-	nni_aio  *aio = ws->rxaio;
+	nni_aio  *aio = &ws->rxaio;
 	ws_frame *frame;
 
 	nni_mtx_lock(&ws->mtx);
@@ -1055,11 +1104,16 @@ ws_read_cb(void *arg)
 		return;
 	}
 
-	if (nni_aio_result(aio) != 0) {
+	if (nni_aio_result(aio) != NNG_OK) {
 		// on a read error, we assume the connection was
 		// abruptly closed, and we don't try to shut down nicely
 		ws->closed = true;
 		ws_close(ws, 0);
+		nni_mtx_unlock(&ws->mtx);
+		return;
+	}
+	if (nni_aio_iov_count(aio) != 0) {
+		nng_stream_recv(ws->stream, aio);
 		nni_mtx_unlock(&ws->mtx);
 		return;
 	}
@@ -1085,7 +1139,7 @@ ws_read_cb(void *arg)
 			iov.iov_buf = frame->head + 2;
 			iov.iov_len = frame->hlen - 2;
 			nni_aio_set_iov(aio, 1, &iov);
-			nni_http_read_full(ws->http, aio);
+			nng_stream_recv(ws->stream, aio);
 			nni_mtx_unlock(&ws->mtx);
 			return;
 		}
@@ -1130,7 +1184,7 @@ ws_read_cb(void *arg)
 		// length of the message has not exceeded our recvmax.
 		// (Protect against an infinite stream of small messages!)
 		if ((!ws->isstream) && (ws->recvmax > 0)) {
-			if (ws->rxq_size + frame->len > ws->recvmax)  {
+			if (ws->rxq_size + frame->len > ws->recvmax) {
 				ws_close(ws, WS_CLOSE_TOO_BIG);
 				nni_mtx_unlock(&ws->mtx);
 				return;
@@ -1175,7 +1229,7 @@ ws_read_cb(void *arg)
 			iov.iov_buf = frame->buf;
 			iov.iov_len = frame->len;
 			nni_aio_set_iov(aio, 1, &iov);
-			nni_http_read_full(ws->http, aio);
+			nng_stream_recv(ws->stream, aio);
 			nni_mtx_unlock(&ws->mtx);
 			return;
 		}
@@ -1190,7 +1244,7 @@ ws_read_cb(void *arg)
 }
 
 static void
-ws_read_cancel(nni_aio *aio, void *arg, int rv)
+ws_read_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
 	nni_ws *ws = arg;
 
@@ -1211,24 +1265,18 @@ ws_close_error(nni_ws *ws, uint16_t code)
 }
 
 static void
-ws_fini(void *arg)
+ws_stop(void *arg)
 {
-	nni_ws   *ws = arg;
-	ws_frame *frame;
-	nng_aio  *aio;
-
+	nni_ws *ws = arg;
 	ws_close_error(ws, WS_CLOSE_NORMAL_CLOSE);
 
 	// Give a chance for the close frame to drain.
-	if (ws->closeaio) {
-		nni_aio_wait(ws->closeaio);
-	}
+	nni_aio_wait(&ws->closeaio);
 
-	nni_aio_stop(ws->rxaio);
-	nni_aio_stop(ws->txaio);
-	nni_aio_stop(ws->closeaio);
-	nni_aio_stop(ws->httpaio);
-	nni_aio_stop(ws->connaio);
+	nni_aio_stop(&ws->rxaio);
+	nni_aio_stop(&ws->txaio);
+	nni_aio_stop(&ws->closeaio);
+	nni_aio_stop(&ws->httpaio);
 
 	if (nni_list_node_active(&ws->node)) {
 		nni_ws_dialer *d;
@@ -1240,6 +1288,16 @@ ws_fini(void *arg)
 			nni_mtx_unlock(&d->mtx);
 		}
 	}
+}
+
+static void
+ws_fini(void *arg)
+{
+	nni_ws   *ws = arg;
+	ws_frame *frame;
+	nng_aio  *aio;
+
+	ws_stop(ws);
 
 	nni_mtx_lock(&ws->mtx);
 	while ((frame = nni_list_first(&ws->rxq)) != NULL) {
@@ -1267,24 +1325,27 @@ ws_fini(void *arg)
 
 	nni_mtx_unlock(&ws->mtx);
 
-	if (ws->http) {
+	if (ws->stream) {
+		nng_stream_free(ws->stream);
+	} else if (ws->http) {
 		nni_http_conn_fini(ws->http);
 	}
-	if (ws->req) {
-		nni_http_req_free(ws->req);
-	}
-	if (ws->res) {
-		nni_http_res_free(ws->res);
+	if (ws->client_owned) {
+		nni_http_client_fini(ws->client);
+		nng_url_free(ws->url);
 	}
 
-	nni_strfree(ws->reqhdrs);
-	nni_strfree(ws->reshdrs);
-	nni_aio_free(ws->rxaio);
-	nni_aio_free(ws->txaio);
-	nni_aio_free(ws->closeaio);
-	nni_aio_free(ws->httpaio);
-	nni_aio_free(ws->connaio);
+	nni_aio_fini(&ws->rxaio);
+	nni_aio_fini(&ws->txaio);
+	nni_aio_fini(&ws->closeaio);
+	nni_aio_fini(&ws->httpaio);
+	nni_aio_fini(&ws->connaio);
 	nni_mtx_fini(&ws->mtx);
+#ifdef NNG_TEST_LIB
+	if (ws->test_free_count != NULL) {
+		nni_atomic_inc(ws->test_free_count);
+	}
+#endif
 	NNI_FREE_STRUCT(ws);
 }
 
@@ -1306,7 +1367,11 @@ ws_http_cb_listener(nni_ws *ws, nni_aio *aio)
 
 	nni_mtx_lock(&l->mtx);
 	nni_list_remove(&l->reply, ws);
-	if (nni_aio_result(aio) != 0) {
+	// Wake shutdown waiters on error as well as successful completion.
+	if (nni_list_empty(&l->reply)) {
+		nni_cv_wake(&l->cv);
+	}
+	if ((nni_aio_result(aio) != NNG_OK) || l->closed) {
 		nni_mtx_unlock(&l->mtx);
 		ws_reap(ws);
 		return;
@@ -1319,10 +1384,168 @@ ws_http_cb_listener(nni_ws *ws, nni_aio *aio)
 	} else {
 		nni_list_append(&l->pend, ws);
 	}
-	if (nni_list_empty(&l->reply)) {
-		nni_cv_wake(&l->cv);
-	}
 	nni_mtx_unlock(&l->mtx);
+}
+
+static bool
+ws_same_origin(const nng_url *a, const nng_url *b)
+{
+	return ((strcmp(a->u_scheme, b->u_scheme) == 0) &&
+	    (a->u_port == b->u_port) &&
+	    (strcmp(a->u_hostname, b->u_hostname) == 0));
+}
+
+// Build a WebSocket URL from a Location header.  HTTP redirect locations are
+// URI references, so permit the common absolute-path and relative-path forms
+// in addition to absolute ws: and wss: URLs.
+static nng_err
+ws_redirect_url(nng_url **urlp, const nng_url *base, const char *location)
+{
+	const char *path;
+	const char *sep;
+	char       *url    = NULL;
+	char       *origin = NULL;
+	nng_url     origin_url;
+	nng_err     rv;
+
+	if ((location == NULL) || (location[0] == '\0')) {
+		return (NNG_EPROTO);
+	}
+	if ((strncmp(location, "http://", 7) == 0) ||
+	    (strncmp(location, "https://", 8) == 0)) {
+		const char *suffix = location + (location[4] == ':' ? 4 : 5);
+		if (nni_asprintf(&url, "%s%s",
+		        location[4] == ':' ? "ws" : "wss", suffix) != 0) {
+			return (NNG_ENOMEM);
+		}
+	} else if (((sep = strstr(location, "://")) != NULL) &&
+	    (strcspn(location, "/?#") > (size_t) (sep - location))) {
+		url = nni_strdup(location);
+	} else {
+		origin_url            = *base;
+		origin_url.u_path     = "";
+		origin_url.u_query    = NULL;
+		origin_url.u_fragment = NULL;
+		if ((rv = nni_url_asprintf(&origin, &origin_url)) != NNG_OK) {
+			return (rv);
+		}
+		if (location[0] == '#') {
+			// Fragments are not sent in HTTP requests.  A
+			// fragment-only reference retains the current path and
+			// query.
+			rv = nni_url_asprintf(&url, base);
+		} else if (strncmp(location, "//", 2) == 0) {
+			rv = nni_asprintf(
+			    &url, "%s:%s", base->u_scheme, location);
+		} else if (location[0] == '/') {
+			rv = nni_asprintf(&url, "%s%s", origin, location);
+		} else if (location[0] == '?') {
+			path = base->u_path[0] == '\0' ? "/" : base->u_path;
+			rv   = nni_asprintf(
+			    &url, "%s%s%s", origin, path, location);
+		} else {
+			path = strrchr(base->u_path, '/');
+			if (path == NULL) {
+				rv = nni_asprintf(
+				    &url, "%s/%s", origin, location);
+			} else {
+				rv = nni_asprintf(&url, "%s%.*s/%s", origin,
+				    (int) (path - base->u_path), base->u_path,
+				    location);
+			}
+		}
+		nni_strfree(origin);
+		if (rv != 0) {
+			return (NNG_ENOMEM);
+		}
+	}
+	if (url == NULL) {
+		return (NNG_ENOMEM);
+	}
+	rv = nng_url_parse(urlp, url);
+	nni_strfree(url);
+	if ((rv != NNG_OK) ||
+	    ((strcmp((*urlp)->u_scheme, "ws") != 0) &&
+	        (strcmp((*urlp)->u_scheme, "wss") != 0) &&
+	        (strcmp((*urlp)->u_scheme, "ws4") != 0) &&
+	        (strcmp((*urlp)->u_scheme, "wss4") != 0) &&
+	        (strcmp((*urlp)->u_scheme, "ws6") != 0) &&
+	        (strcmp((*urlp)->u_scheme, "wss6") != 0))) {
+		if (rv == NNG_OK) {
+			nng_url_free(*urlp);
+		}
+		return (NNG_EPROTO);
+	}
+	return (NNG_OK);
+}
+
+static nng_err
+ws_redirect(nni_ws *ws, nni_ws_dialer *d)
+{
+	nng_http_client *client;
+	nng_tls_config  *tls;
+	nng_url         *url;
+	bool             value;
+	size_t           size;
+	nng_err          rv;
+	const char *options[] = { NNG_OPT_TCP_NODELAY, NNG_OPT_TCP_KEEPALIVE,
+		NULL };
+
+	if (ws->redirects == WS_MAX_REDIRECTS) {
+		return (NNG_EPROTO);
+	}
+	if ((rv = ws_redirect_url(&url, ws->url,
+	         nng_http_get_header(ws->http, "Location"))) != NNG_OK) {
+		return (rv);
+	}
+	if ((rv = nni_http_client_init(&client, url)) != NNG_OK) {
+		nng_url_free(url);
+		return (rv);
+	}
+	// A TLS config carries the SNI and peer-verification hostname.  Reuse
+	// it only when that hostname remains valid; a new client otherwise has
+	// the redirect target's hostname in its default TLS config.
+	if ((strncmp(url->u_scheme, "wss", 3) == 0) &&
+	    ws_same_origin(d->url, url) &&
+	    (nni_http_client_get_tls(d->client, &tls) == NNG_OK)) {
+		if ((rv = nni_http_client_set_tls(client, tls)) != NNG_OK) {
+			goto error;
+		}
+	}
+	for (const char **optionp = options; *optionp != NULL; optionp++) {
+		const char *option = *optionp;
+		size               = sizeof(value);
+		if (nni_http_client_get(d->client, option, &value, &size,
+		        NNI_TYPE_BOOL) == NNG_OK) {
+			if ((rv = nni_http_client_set(client, option, &value,
+			         sizeof(value), NNI_TYPE_BOOL)) != NNG_OK) {
+				goto error;
+			}
+		}
+	}
+	if (d->bound &&
+	    ((rv = nni_http_client_bind(client, &d->bindaddr)) != NNG_OK)) {
+		goto error;
+	}
+	nni_http_conn_fini(ws->http);
+	if (ws->client_owned) {
+		nni_http_client_fini(ws->client);
+		nng_url_free(ws->url);
+	}
+	ws->http         = NULL;
+	ws->url          = url;
+	ws->client       = client;
+	ws->client_owned = true;
+	ws->send_headers = ws_same_origin(d->url, url);
+	ws->recv_res     = false;
+	ws->redirects++;
+	nni_http_client_connect(client, &ws->connaio);
+	return (NNG_OK);
+
+error:
+	nni_http_client_fini(client);
+	nng_url_free(url);
+	return (rv);
 }
 
 static void
@@ -1330,7 +1553,7 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 {
 	nni_ws_dialer *d;
 	nni_aio       *uaio;
-	int            rv;
+	nng_err        rv;
 	uint16_t       status;
 	char           wskey[29];
 	const char    *ptr;
@@ -1345,29 +1568,34 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 	// Note that its possible that the user canceled the request,
 	// in which case we no longer care, and just go to the error
 	// case to discard the ws.
-	if (((rv = nni_aio_result(aio)) != 0) || (uaio == NULL)) {
+	if (((rv = nni_aio_result(aio)) != NNG_OK) || (uaio == NULL)) {
 		goto err;
 	}
 
 	// There is a race between the dialer closing and any connections
 	// that were in progress completing.
-	if (d->closed){
+	if (d->closed) {
 		rv = NNG_ECLOSED;
 		goto err;
 	}
 
 	// If we have no response structure, then this was completion
 	// of sending the request.  Prepare an empty response, and read it.
-	if (ws->res == NULL) {
-		if ((rv = nni_http_res_alloc(&ws->res)) != 0) {
-			goto err;
-		}
-		nni_http_read_res(ws->http, ws->res, ws->httpaio);
+	if (!ws->recv_res) {
+		ws->recv_res = true;
+		nng_http_read_response(ws->http, &ws->httpaio);
 		nni_mtx_unlock(&d->mtx);
 		return;
 	}
 
-	status = nni_http_res_get_status(ws->res);
+	status = nni_http_get_status(ws->http);
+	if ((status >= 300) && (status < 400) && d->follow_redirects) {
+		if ((rv = ws_redirect(ws, d)) == NNG_OK) {
+			nni_mtx_unlock(&d->mtx);
+			return;
+		}
+		goto err;
+	}
 	switch (status) {
 	case NNG_HTTP_STATUS_SWITCHING:
 		break;
@@ -1377,6 +1605,7 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 		goto err;
 	case NNG_HTTP_STATUS_NOT_FOUND:
 	case NNG_HTTP_STATUS_METHOD_NOT_ALLOWED:
+	case NNG_HTTP_STATUS_NOT_IMPLEMENTED:
 		rv = NNG_ECONNREFUSED; // Treat these as refusals.
 		goto err;
 	case NNG_HTTP_STATUS_BAD_REQUEST:
@@ -1386,34 +1615,34 @@ ws_http_cb_dialer(nni_ws *ws, nni_aio *aio)
 		goto err;
 	}
 
-	// Check that the server gave us back the right key.
-	rv = ws_make_accept(
-	    nni_http_req_get_header(ws->req, "Sec-WebSocket-Key"), wskey);
+	rv = ws_make_accept(ws->keybuf, wskey);
 	if (rv != 0) {
 		goto err;
 	}
 
-#define GETH(h) nni_http_res_get_header(ws->res, h)
-
-	if (((ptr = GETH("Sec-WebSocket-Accept")) == NULL) ||
+	if (((ptr = nng_http_get_header(ws->http, "Sec-WebSocket-Accept")) ==
+	        NULL) ||
 	    (strcmp(ptr, wskey) != 0) ||
-	    ((ptr = GETH("Connection")) == NULL) ||
+	    ((ptr = nng_http_get_header(ws->http, "Connection")) == NULL) ||
 	    (!ws_contains_word(ptr, "upgrade")) ||
-	    ((ptr = GETH("Upgrade")) == NULL) ||
+	    ((ptr = nng_http_get_header(ws->http, "Upgrade")) == NULL) ||
 	    (strcmp(ptr, "websocket") != 0)) {
 		ws_close_error(ws, WS_CLOSE_PROTOCOL_ERR);
 		rv = NNG_EPROTO;
 		goto err;
 	}
 	if (d->proto != NULL) {
-		if (((ptr = GETH("Sec-WebSocket-Protocol")) == NULL) ||
+		if (((ptr = nng_http_get_header(
+		          ws->http, "Sec-WebSocket-Protocol")) == NULL) ||
 		    (!ws_contains_word(d->proto, ptr))) {
 			ws_close_error(ws, WS_CLOSE_PROTOCOL_ERR);
 			rv = NNG_EPROTO;
 			goto err;
 		}
 	}
-#undef GETH
+	if ((rv = nng_http_hijack_stream(ws->http, &ws->stream)) != 0) {
+		goto err;
+	}
 
 	// At this point, we are in business!
 	nni_list_remove(&d->wspend, ws);
@@ -1446,7 +1675,7 @@ static void
 ws_http_cb(void *arg)
 {
 	nni_ws  *ws  = arg;
-	nni_aio *aio = ws->httpaio;
+	nni_aio *aio = &ws->httpaio;
 
 	if (ws->server) {
 		ws_http_cb_listener(ws, aio);
@@ -1459,7 +1688,6 @@ static int
 ws_init(nni_ws **wsp)
 {
 	nni_ws *ws;
-	int     rv;
 
 	if ((ws = NNI_ALLOC_STRUCT(ws)) == NULL) {
 		return (NNG_ENOMEM);
@@ -1470,28 +1698,80 @@ ws_init(nni_ws **wsp)
 	nni_aio_list_init(&ws->sendq);
 	nni_aio_list_init(&ws->recvq);
 
-	if (((rv = nni_aio_alloc(&ws->closeaio, ws_close_cb, ws)) != 0) ||
-	    ((rv = nni_aio_alloc(&ws->txaio, ws_write_cb, ws)) != 0) ||
-	    ((rv = nni_aio_alloc(&ws->rxaio, ws_read_cb, ws)) != 0) ||
-	    ((rv = nni_aio_alloc(&ws->httpaio, ws_http_cb, ws)) != 0) ||
-	    ((rv = nni_aio_alloc(&ws->connaio, ws_conn_cb, ws)) != 0)) {
-		ws_fini(ws);
-		return (rv);
-	}
+	nni_aio_init(&ws->closeaio, ws_close_cb, ws);
+	nni_aio_init(&ws->txaio, ws_write_cb, ws);
+	nni_aio_init(&ws->rxaio, ws_read_cb, ws);
+	nni_aio_init(&ws->httpaio, ws_http_cb, ws);
+	nni_aio_init(&ws->connaio, ws_conn_cb, ws);
 
-	nni_aio_set_timeout(ws->closeaio, 100);
-	nni_aio_set_timeout(ws->httpaio, 2000);
+	nni_aio_set_timeout(&ws->closeaio, 100);
+	nni_aio_set_timeout(&ws->httpaio, 2000);
 
-	ws->ops.s_close = ws_str_close;
-	ws->ops.s_free  = ws_str_free;
-	ws->ops.s_send  = ws_str_send;
-	ws->ops.s_recv  = ws_str_recv;
-	ws->ops.s_get   = ws_str_get;
-	ws->ops.s_set   = ws_str_set;
+	ws->ops.s_close     = ws_str_close;
+	ws->ops.s_free      = ws_str_free;
+	ws->ops.s_stop      = ws_stop;
+	ws->ops.s_send      = ws_str_send;
+	ws->ops.s_recv      = ws_str_recv;
+	ws->ops.s_get       = ws_str_get;
+	ws->ops.s_peer_cert = ws_str_peer_cert;
+	ws->ops.s_peer_addr = ws_str_peer_addr;
+	ws->ops.s_self_addr = ws_str_self_addr;
 
 	ws->fragsize = 1 << 20; // we won't send a frame larger than this
 	*wsp         = ws;
 	return (0);
+}
+
+#ifdef NNG_TEST_LIB
+nng_err
+nni_ws_test_stream_alloc(nng_stream **sp, nng_stream *transport)
+{
+	nni_ws *ws;
+	nng_err rv;
+
+	if ((rv = ws_init(&ws)) != NNG_OK) {
+		return (rv);
+	}
+	ws->stream   = transport;
+	ws->server   = true;
+	ws->isstream = true;
+	ws->ready    = true;
+	*sp          = &ws->ops;
+	return (NNG_OK);
+}
+#endif
+
+static void
+ws_listener_stop(void *arg)
+{
+	nni_ws_listener  *l = arg;
+	nni_http_handler *h;
+	nni_http_server  *s;
+
+	ws_listener_close(l);
+
+	nni_mtx_lock(&l->mtx);
+	while (!nni_list_empty(&l->reply)) {
+#ifdef NNG_TEST_LIB
+		if (l->test_stop_wait != NULL) {
+			nni_aio_finish(l->test_stop_wait, NNG_OK, 0);
+			l->test_stop_wait = NULL;
+		}
+#endif
+		nni_cv_wait(&l->cv);
+	}
+	h          = l->handler;
+	s          = l->server;
+	l->handler = NULL;
+	l->server  = NULL;
+	nni_mtx_unlock(&l->mtx);
+
+	if (h != NULL) {
+		nni_http_handler_fini(h);
+	}
+	if (s != NULL) {
+		nni_http_server_fini(s);
+	}
 }
 
 static void
@@ -1500,22 +1780,7 @@ ws_listener_free(void *arg)
 	nni_ws_listener *l = arg;
 	ws_header       *hdr;
 
-	ws_listener_close(l);
-
-	nni_mtx_lock(&l->mtx);
-	while (!nni_list_empty(&l->reply)) {
-		nni_cv_wait(&l->cv);
-	}
-	nni_mtx_unlock(&l->mtx);
-
-	if (l->handler != NULL) {
-		nni_http_handler_fini(l->handler);
-		l->handler = NULL;
-	}
-	if (l->server != NULL) {
-		nni_http_server_fini(l->server);
-		l->server = NULL;
-	}
+	ws_listener_stop(l);
 
 	nni_cv_fini(&l->cv);
 	nni_mtx_fini(&l->mtx);
@@ -1533,25 +1798,16 @@ ws_listener_free(void *arg)
 }
 
 static void
-ws_handler(nni_aio *aio)
+ws_handler(nng_http *conn, void *arg, nng_aio *aio)
 {
-	nni_ws_listener  *l;
-	nni_ws           *ws;
-	nni_http_conn    *conn;
-	nni_http_req     *req;
-	nni_http_res     *res;
-	nni_http_handler *h;
-	const char       *ptr;
-	const char       *proto;
-	uint16_t          status;
-	int               rv;
-	char              key[29];
-	ws_header        *hdr;
-
-	req  = nni_aio_get_input(aio, 0);
-	h    = nni_aio_get_input(aio, 1);
-	conn = nni_aio_get_input(aio, 2);
-	l    = nni_http_handler_get_data(h);
+	nni_ws_listener *l = arg;
+	nni_ws          *ws;
+	const char      *ptr;
+	const char      *proto;
+	uint16_t         status;
+	int              rv;
+	char             key[29];
+	ws_header       *hdr;
 
 	nni_mtx_lock(&l->mtx);
 	if (l->closed) {
@@ -1560,39 +1816,39 @@ ws_handler(nni_aio *aio)
 	}
 
 	// Now check the headers, etc.
-	if (strcmp(nni_http_req_get_version(req), "HTTP/1.1") != 0) {
+	if (strcmp(nng_http_get_version(conn), "HTTP/1.1") != 0) {
 		status = NNG_HTTP_STATUS_HTTP_VERSION_NOT_SUPP;
 		goto err;
 	}
 
-	if (strcmp(nni_http_req_get_method(req), "GET") != 0) {
+	if (strcmp(nng_http_get_method(conn), "GET") != 0) {
 		// HEAD request.  We can't really deal with it.
 		status = NNG_HTTP_STATUS_BAD_REQUEST;
 		goto err;
 	}
 
-#define GETH(h) nni_http_req_get_header(req, h)
-#define SETH(h, v) nni_http_res_set_header(res, h, v)
-
-	if ((((ptr = GETH("Content-Length")) != NULL) && (atoi(ptr) > 0)) ||
-	    (((ptr = GETH("Transfer-Encoding")) != NULL) &&
+	if ((((ptr = nng_http_get_header(conn, "Content-Length")) != NULL) &&
+	        (atoi(ptr) > 0)) ||
+	    (((ptr = nng_http_get_header(conn, "Transfer-Encoding")) !=
+	         NULL) &&
 	        (nni_strcasestr(ptr, "chunked") != NULL))) {
-		status = NNG_HTTP_STATUS_PAYLOAD_TOO_LARGE;
+		status = NNG_HTTP_STATUS_CONTENT_TOO_LARGE;
 		goto err;
 	}
 
 	// These headers have to be present.
-	if (((ptr = GETH("Upgrade")) == NULL) ||
+	if (((ptr = nng_http_get_header(conn, "Upgrade")) == NULL) ||
 	    (!ws_contains_word(ptr, "websocket")) ||
-	    ((ptr = GETH("Connection")) == NULL) ||
+	    ((ptr = nng_http_get_header(conn, "Connection")) == NULL) ||
 	    (!ws_contains_word(ptr, "upgrade")) ||
-	    ((ptr = GETH("Sec-WebSocket-Version")) == NULL) ||
+	    ((ptr = nng_http_get_header(conn, "Sec-WebSocket-Version")) ==
+	        NULL) ||
 	    (strcmp(ptr, "13") != 0)) {
 		status = NNG_HTTP_STATUS_BAD_REQUEST;
 		goto err;
 	}
 
-	if (((ptr = GETH("Sec-WebSocket-Key")) == NULL) ||
+	if (((ptr = nng_http_get_header(conn, "Sec-WebSocket-Key")) == NULL) ||
 	    (ws_make_accept(ptr, key) != 0)) {
 		status = NNG_HTTP_STATUS_BAD_REQUEST;
 		goto err;
@@ -1602,7 +1858,7 @@ ws_handler(nni_aio *aio)
 	// we need to try to match it to what the handler says we
 	// support. (If no suitable option is found in the handler, we
 	// fail the request.)
-	proto = GETH("Sec-WebSocket-Protocol");
+	proto = nng_http_get_header(conn, "Sec-WebSocket-Protocol");
 	if (proto == NULL) {
 		if (l->proto != NULL) {
 			status = NNG_HTTP_STATUS_BAD_REQUEST;
@@ -1614,37 +1870,14 @@ ws_handler(nni_aio *aio)
 		goto err;
 	}
 
-	if ((rv = nni_http_res_alloc(&res)) != 0) {
-		// Give a chance to reply to client.
-		status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
-		goto err;
-	}
-
-	if (nni_http_res_set_status(res, NNG_HTTP_STATUS_SWITCHING) != 0) {
-		nni_http_res_free(res);
-		status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
-		goto err;
-	}
-
-	if ((SETH("Connection", "Upgrade") != 0) ||
-	    (SETH("Upgrade", "websocket") != 0) ||
-	    (SETH("Sec-WebSocket-Accept", key) != 0)) {
-		status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
-		nni_http_res_free(res);
-		goto err;
-	}
-	if ((proto != NULL) && (SETH("Sec-WebSocket-Protocol", proto) != 0)) {
-		status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
-		nni_http_res_free(res);
-		goto err;
-	}
+	nng_http_set_status(conn, NNG_HTTP_STATUS_SWITCHING, NULL);
 
 	// Set any user supplied headers.  This is better than using a hook
-	// for most things, because it is loads easier.
+	// for most things, because it is loads easier.  Note that websocket
+	// headers we care about will be overridden below!
 	NNI_LIST_FOREACH (&l->headers, hdr) {
-		if (SETH(hdr->name, hdr->value) != 0) {
+		if (nng_http_set_header(conn, hdr->name, hdr->value) != 0) {
 			status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
-			nni_http_res_free(res);
 			goto err;
 		}
 	}
@@ -1654,46 +1887,32 @@ ws_handler(nni_aio *aio)
 	// need to, because it's much more complex.  But if you want to set
 	// up an HTTP Authorization handler this might be the only choice.
 	if (l->hookfn != NULL) {
-		rv = l->hookfn(l->hookarg, req, res);
+		rv = l->hookfn(l->hookarg, conn);
 		if (rv != 0) {
-			nni_http_res_free(res);
 			nni_aio_finish_error(aio, rv);
 			nni_mtx_unlock(&l->mtx);
 			return;
 		}
 
-		if (nni_http_res_get_status(res) !=
-		    NNG_HTTP_STATUS_SWITCHING) {
+		if (nng_http_get_status(conn) != NNG_HTTP_STATUS_SWITCHING) {
 			// The hook has decided to give back a
 			// different reply and we are not upgrading
 			// anymore.  For example the Origin might not
 			// be permitted, or another level of
-			// authentication may be required. (Note that
-			// the hook can also give back various other
-			// headers, but it would be bad for it to alter
-			// the websocket mandated headers.)
-			nni_http_req_free(req);
-			nni_aio_set_output(aio, 0, res);
+			// authentication may be required.
 			nni_aio_finish(aio, 0, 0);
 			nni_mtx_unlock(&l->mtx);
 			return;
 		}
 	}
 
-#undef GETH
-#undef SETH
-
 	// We are good to go, provided we can get the websocket struct,
 	// and send the reply.
 	if ((rv = ws_init(&ws)) != 0) {
-		nni_http_req_free(req);
-		nni_http_res_free(res);
 		status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
 		goto err;
 	}
 	ws->http      = conn;
-	ws->req       = req;
-	ws->res       = res;
 	ws->server    = true;
 	ws->maxframe  = l->maxframe;
 	ws->fragsize  = l->fragsize;
@@ -1702,27 +1921,48 @@ ws_handler(nni_aio *aio)
 	ws->recv_text = l->recv_text;
 	ws->send_text = l->send_text;
 	ws->listener  = l;
+	memcpy(ws->keybuf, key, sizeof(ws->keybuf));
 
+	nni_http_set_static_header(
+	    conn, &ws->hdrs.connection, "Connection", "Upgrade");
+	nni_http_set_static_header(
+	    conn, &ws->hdrs.upgrade, "Upgrade", "websocket");
+	nni_http_set_static_header(
+	    conn, &ws->hdrs.wsaccept, "Sec-WebSocket-Accept", ws->keybuf);
+	if (proto != NULL) {
+		// NB: we still have the request protocol in the header, so
+		// that should be fine.
+		nni_http_set_static_header(
+		    conn, &ws->hdrs.wsproto, "Sec-WebSocket-Protocol", proto);
+	}
+
+	if ((rv = nng_http_hijack_stream(conn, &ws->stream)) != 0) {
+		ws->http = NULL;
+		ws_reap(ws);
+		status = NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR;
+		goto err;
+	}
+#ifdef NNG_TEST_LIB
+	ws->test_free_count = l->test_free_count;
+#endif
 	nni_list_append(&l->reply, ws);
-	nni_http_write_res(conn, res, ws->httpaio);
-	(void) nni_http_hijack(conn);
+	nng_http_write_response(conn, &ws->httpaio);
 	nni_aio_set_output(aio, 0, NULL);
 	nni_aio_finish(aio, 0, 0);
 	nni_mtx_unlock(&l->mtx);
 	return;
 
 err:
-	if ((rv = nni_http_res_alloc_error(&res, status)) != 0) {
+	if ((rv = nni_http_set_error(conn, status, NULL, NULL)) != 0) {
 		nni_aio_finish_error(aio, rv);
 	} else {
-		nni_aio_set_output(aio, 0, res);
 		nni_aio_finish(aio, 0, 0);
 	}
 	nni_mtx_unlock(&l->mtx);
 }
 
 static void
-ws_accept_cancel(nni_aio *aio, void *arg, int rv)
+ws_accept_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
 	nni_ws_listener *l = arg;
 
@@ -1739,11 +1979,8 @@ ws_listener_accept(void *arg, nni_aio *aio)
 {
 	nni_ws_listener *l = arg;
 	nni_ws          *ws;
-	int              rv;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
+	nni_aio_reset(aio);
 	nni_mtx_lock(&l->mtx);
 	if (l->closed) {
 		nni_aio_finish_error(aio, NNG_ECLOSED);
@@ -1762,8 +1999,7 @@ ws_listener_accept(void *arg, nni_aio *aio)
 		nni_aio_finish(aio, 0, 0);
 		return;
 	}
-	if ((rv = nni_aio_schedule(aio, ws_accept_cancel, l)) != 0) {
-		nni_aio_finish_error(aio, rv);
+	if (!nni_aio_start(aio, ws_accept_cancel, l)) {
 		nni_mtx_unlock(&l->mtx);
 		return;
 	}
@@ -1776,6 +2012,7 @@ ws_listener_close(void *arg)
 {
 	nni_ws_listener *l = arg;
 	nni_ws          *ws;
+	nni_aio         *aio;
 	nni_mtx_lock(&l->mtx);
 	if (l->closed) {
 		nni_mtx_unlock(&l->mtx);
@@ -1787,14 +2024,87 @@ ws_listener_close(void *arg)
 		nni_http_server_close(l->server);
 		l->started = false;
 	}
-	NNI_LIST_FOREACH (&l->pend, ws) {
+	while ((aio = nni_list_first(&l->aios)) != NULL) {
+		nni_aio_list_remove(aio);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+	}
+	while ((ws = nni_list_first(&l->pend)) != NULL) {
+		nni_list_remove(&l->pend, ws);
 		ws_close_error(ws, WS_CLOSE_GOING_AWAY);
+		ws_reap(ws);
 	}
 	NNI_LIST_FOREACH (&l->reply, ws) {
 		ws_close_error(ws, WS_CLOSE_GOING_AWAY);
 	}
 	nni_mtx_unlock(&l->mtx);
 }
+
+#ifdef NNG_TEST_LIB
+// Count destruction of real upgraded WebSockets belonging to this listener.
+void
+nni_ws_test_listener_free_count(
+    nng_stream_listener *listener, nni_atomic_int *count)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_mtx_lock(&l->mtx);
+	l->test_free_count = count;
+	nni_mtx_unlock(&l->mtx);
+}
+
+bool
+nni_ws_test_listener_has_pending(nng_stream_listener *listener)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_mtx_lock(&l->mtx);
+	bool pending = !nni_list_empty(&l->pend);
+	nni_mtx_unlock(&l->mtx);
+	return (pending);
+}
+
+// Queue a controlled connection without an HTTP handshake. The listener owns
+// the stream. The test explicitly completes an active reply AIO.
+nng_err
+nni_ws_test_listener_queue(nng_stream_listener *listener, nng_stream *stream,
+    bool replying, nni_aio *waiting, nni_aio **reply)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_ws          *ws;
+	nng_err          rv;
+
+	if ((rv = ws_init(&ws)) != NNG_OK) {
+		return (rv);
+	}
+	ws->stream   = stream;
+	ws->server   = true;
+	ws->isstream = true;
+	ws->listener = l;
+	ws->ready    = !replying;
+	nni_mtx_lock(&l->mtx);
+	if (replying) {
+		nni_aio_set_timeout(&ws->httpaio, NNG_DURATION_INFINITE);
+		bool started = nni_aio_start(&ws->httpaio, NULL, NULL);
+		NNI_ASSERT(started);
+		NNI_ARG_UNUSED(started);
+		*reply            = &ws->httpaio;
+		l->test_stop_wait = waiting;
+		nni_list_append(&l->reply, ws);
+	} else {
+		nni_list_append(&l->pend, ws);
+	}
+	nni_mtx_unlock(&l->mtx);
+	return (NNG_OK);
+}
+
+// Allow a failed regression to release a shutdown waiter before cleanup.
+void
+nni_ws_test_listener_wake(nng_stream_listener *listener)
+{
+	nni_ws_listener *l = (void *) listener;
+	nni_mtx_lock(&l->mtx);
+	nni_cv_wake(&l->cv);
+	nni_mtx_unlock(&l->mtx);
+}
+#endif
 
 // XXX: Consider replacing this with an option.
 void
@@ -1807,11 +2117,11 @@ nni_ws_listener_hook(
 	nni_mtx_unlock(&l->mtx);
 }
 
-static int
+static nng_err
 ws_listener_listen(void *arg)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 
 	nni_mtx_lock(&l->mtx);
 	if (l->closed) {
@@ -1822,15 +2132,19 @@ ws_listener_listen(void *arg)
 		nni_mtx_unlock(&l->mtx);
 		return (NNG_ESTATE);
 	}
+	if (l->tree) {
+		nni_http_handler_set_tree(l->handler);
+	}
 
-	if ((rv = nni_http_server_add_handler(l->server, l->handler)) != 0) {
+	if ((rv = nni_http_server_add_handler(l->server, l->handler)) !=
+	    NNG_OK) {
 		nni_http_server_fini(l->server);
 		l->server = NULL;
 		nni_mtx_unlock(&l->mtx);
 		return (rv);
 	}
 
-	if ((rv = nni_http_server_start(l->server)) != 0) {
+	if ((rv = nni_http_server_start(l->server)) != NNG_OK) {
 		nni_http_server_del_handler(l->server, l->handler);
 		nni_http_server_fini(l->server);
 		l->server = NULL;
@@ -1841,20 +2155,20 @@ ws_listener_listen(void *arg)
 	l->started = true;
 
 	nni_mtx_unlock(&l->mtx);
-	return (0);
+	return (NNG_OK);
 }
 
-static int
+static nng_err
 ws_listener_set_size(
     nni_ws_listener *l, size_t *valp, const void *buf, size_t sz, nni_type t)
 {
-	size_t val;
-	int    rv;
+	size_t  val;
+	nng_err rv;
 
 	// Max size is limited to 4 GB, but you really never want to have
 	// to have a larger value.  If you think you need that, you're doing it
 	// wrong.  You *can* set the size to 0 for unlimited.
-	if ((rv = nni_copyin_size(&val, buf, sz, 0, NNI_MAXSZ, t)) == 0) {
+	if ((rv = nni_copyin_size(&val, buf, sz, 0, NNI_MAXSZ, t)) == NNG_OK) {
 		nni_mtx_lock(&l->mtx);
 		*valp = val;
 		nni_mtx_unlock(&l->mtx);
@@ -1862,7 +2176,7 @@ ws_listener_set_size(
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_get_size(
     nni_ws_listener *l, size_t *valp, void *buf, size_t *szp, nni_type t)
 {
@@ -1873,69 +2187,55 @@ ws_listener_get_size(
 	return (nni_copyout_size(val, buf, szp, t));
 }
 
-static int
+static nng_err
 ws_listener_set_maxframe(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
 	return (ws_listener_set_size(l, &l->maxframe, buf, sz, t));
 }
 
-static int
+static nng_err
 ws_listener_get_maxframe(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_listener *l = arg;
 	return (ws_listener_get_size(l, &l->maxframe, buf, szp, t));
 }
 
-static int
+static nng_err
 ws_listener_set_fragsize(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
 	return (ws_listener_set_size(l, &l->fragsize, buf, sz, t));
 }
 
-static int
+static nng_err
 ws_listener_get_fragsize(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_listener *l = arg;
 	return (ws_listener_get_size(l, &l->fragsize, buf, szp, t));
 }
 
-static int
+static nng_err
 ws_listener_set_recvmax(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
 	return (ws_listener_set_size(l, &l->recvmax, buf, sz, t));
 }
 
-static int
+static nng_err
 ws_listener_get_recvmax(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_listener *l = arg;
 	return (ws_listener_get_size(l, &l->recvmax, buf, szp, t));
 }
 
-static int
-ws_listener_set_res_headers(void *arg, const void *buf, size_t sz, nni_type t)
-{
-	nni_ws_listener *l = arg;
-	int              rv;
-
-	if ((rv = ws_check_string(buf, sz, t)) == 0) {
-		nni_mtx_lock(&l->mtx);
-		rv = ws_set_headers(&l->headers, buf);
-		nni_mtx_unlock(&l->mtx);
-	}
-	return (rv);
-}
-
-static int
+static nng_err
 ws_listener_set_proto(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 
-	if ((rv = ws_check_string(buf, sz, t)) == 0) {
+	if ((rv = ws_check_string(buf, sz, t)) == NNG_OK) {
 		char *ns;
 		if ((ns = nni_strdup(buf)) == NULL) {
 			rv = NNG_ENOMEM;
@@ -1951,25 +2251,25 @@ ws_listener_set_proto(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_get_proto(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 	nni_mtx_lock(&l->mtx);
 	rv = nni_copyout_str(l->proto != NULL ? l->proto : "", buf, szp, t);
 	nni_mtx_unlock(&l->mtx);
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_set_msgmode(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 	bool             b;
 
-	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == 0) {
+	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&l->mtx);
 		l->isstream = !b;
 		nni_mtx_unlock(&l->mtx);
@@ -1977,14 +2277,48 @@ ws_listener_set_msgmode(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
+ws_listener_set_tree(void *arg, const void *buf, size_t sz, nni_type t)
+{
+	nni_ws_listener *l = arg;
+	nng_err          rv;
+	bool             b;
+
+	if ((rv = nni_copyin_bool(&b, buf, sz, t)) != NNG_OK) {
+		return (rv);
+	}
+
+	nni_mtx_lock(&l->mtx);
+	if (l->started) {
+		rv = NNG_EBUSY;
+	} else {
+		l->tree = b;
+		rv      = NNG_OK;
+	}
+	nni_mtx_unlock(&l->mtx);
+	return (rv);
+}
+
+static nng_err
+ws_listener_get_tree(void *arg, void *buf, size_t *szp, nni_type t)
+{
+	nni_ws_listener *l = arg;
+	nng_err          rv;
+
+	nni_mtx_lock(&l->mtx);
+	rv = nni_copyout_bool(l->tree, buf, szp, t);
+	nni_mtx_unlock(&l->mtx);
+	return (rv);
+}
+
+static nng_err
 ws_listener_set_recv_text(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 	bool             b;
 
-	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == 0) {
+	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&l->mtx);
 		l->recv_text = b;
 		nni_mtx_unlock(&l->mtx);
@@ -1992,14 +2326,14 @@ ws_listener_set_recv_text(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_set_send_text(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 	bool             b;
 
-	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == 0) {
+	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&l->mtx);
 		l->send_text = b;
 		nni_mtx_unlock(&l->mtx);
@@ -2007,36 +2341,24 @@ ws_listener_set_send_text(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_get_recv_text(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 	nni_mtx_lock(&l->mtx);
 	rv = nni_copyout_bool(l->recv_text, buf, szp, t);
 	nni_mtx_unlock(&l->mtx);
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_get_send_text(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 	nni_mtx_lock(&l->mtx);
 	rv = nni_copyout_bool(l->send_text, buf, szp, t);
-	nni_mtx_unlock(&l->mtx);
-	return (rv);
-}
-
-static int
-ws_listener_get_url(void *arg, void *buf, size_t *szp, nni_type t)
-{
-	nni_ws_listener *l = arg;
-	int              rv;
-
-	nni_mtx_lock(&l->mtx);
-	rv = nni_copyout_str(l->url->u_rawurl, buf, szp, t);
 	nni_mtx_unlock(&l->mtx);
 	return (rv);
 }
@@ -2045,6 +2367,11 @@ static const nni_option ws_listener_options[] = {
 	{
 	    .o_name = NNI_OPT_WS_MSGMODE,
 	    .o_set  = ws_listener_set_msgmode,
+	},
+	{
+	    .o_name = NNG_OPT_WS_TREE,
+	    .o_set  = ws_listener_set_tree,
+	    .o_get  = ws_listener_get_tree,
 	},
 	{
 	    .o_name = NNG_OPT_WS_RECVMAXFRAME,
@@ -2062,18 +2389,9 @@ static const nni_option ws_listener_options[] = {
 	    .o_get  = ws_listener_get_recvmax,
 	},
 	{
-	    .o_name = NNG_OPT_WS_RESPONSE_HEADERS,
-	    .o_set  = ws_listener_set_res_headers,
-	    // XXX: Get not implemented yet; likely of marginal value.
-	},
-	{
 	    .o_name = NNG_OPT_WS_PROTOCOL,
 	    .o_set  = ws_listener_set_proto,
 	    .o_get  = ws_listener_get_proto,
-	},
-	{
-	    .o_name = NNG_OPT_URL,
-	    .o_get  = ws_listener_get_url,
 	},
 	{
 	    .o_name = NNG_OPT_WS_RECV_TEXT,
@@ -2090,13 +2408,13 @@ static const nni_option ws_listener_options[] = {
 	},
 };
 
-static int
+static nng_err
 ws_listener_set_header(nni_ws_listener *l, const char *name, const void *buf,
     size_t sz, nni_type t)
 {
-	int rv;
-	name += strlen(NNG_OPT_WS_RESPONSE_HEADER);
-	if ((rv = ws_check_string(buf, sz, t)) == 0) {
+	nng_err rv;
+	name += strlen(NNG_OPT_WS_HEADER);
+	if ((rv = ws_check_string(buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&l->mtx);
 		rv = ws_set_header(&l->headers, name, buf);
 		nni_mtx_unlock(&l->mtx);
@@ -2104,12 +2422,12 @@ ws_listener_set_header(nni_ws_listener *l, const char *name, const void *buf,
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_set(
     void *arg, const char *name, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 
 	rv = nni_setopt(ws_listener_options, name, l, buf, sz, t);
 	if (rv == NNG_ENOTSUP) {
@@ -2117,19 +2435,19 @@ ws_listener_set(
 	}
 
 	if (rv == NNG_ENOTSUP) {
-		if (startswith(name, NNG_OPT_WS_RESPONSE_HEADER)) {
+		if (startswith(name, NNG_OPT_WS_HEADER)) {
 			rv = ws_listener_set_header(l, name, buf, sz, t);
 		}
 	}
 	return (rv);
 }
 
-static int
+static nng_err
 ws_listener_get(
     void *arg, const char *name, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_listener *l = arg;
-	int              rv;
+	nng_err          rv;
 
 	rv = nni_getopt(ws_listener_options, name, l, buf, szp, t);
 	if (rv == NNG_ENOTSUP) {
@@ -2138,11 +2456,25 @@ ws_listener_get(
 	return (rv);
 }
 
-int
+static nng_err
+ws_listener_get_tls(void *arg, nng_tls_config **cfgp)
+{
+	nni_ws_listener *l = arg;
+	return (nni_http_server_get_tls(l->server, cfgp));
+}
+
+static nng_err
+ws_listener_set_tls(void *arg, nng_tls_config *cfg)
+{
+	nni_ws_listener *l = arg;
+	return (nni_http_server_set_tls(l->server, cfg));
+}
+
+nng_err
 nni_ws_listener_alloc(nng_stream_listener **wslp, const nng_url *url)
 {
 	nni_ws_listener *l;
-	int              rv;
+	nng_err          rv;
 	char            *host;
 
 	if ((l = NNI_ALLOC_STRUCT(l)) == NULL) {
@@ -2154,6 +2486,7 @@ nni_ws_listener_alloc(nng_stream_listener **wslp, const nng_url *url)
 
 	NNI_LIST_INIT(&l->pend, nni_ws, node);
 	NNI_LIST_INIT(&l->reply, nni_ws, node);
+	NNI_LIST_INIT(&l->headers, ws_header, node);
 
 	// make a private copy of the url structure.
 	if ((rv = nng_url_clone(&l->url, url)) != 0) {
@@ -2171,25 +2504,29 @@ nni_ws_listener_alloc(nng_stream_listener **wslp, const nng_url *url)
 		return (rv);
 	}
 
-	if (((rv = nni_http_handler_set_host(l->handler, host)) != 0) ||
-	    ((rv = nni_http_handler_set_data(l->handler, l, 0)) != 0) ||
-	    ((rv = nni_http_server_init(&l->server, url)) != 0)) {
+	nni_http_handler_set_host(l->handler, host);
+	nni_http_handler_set_data(l->handler, l, 0);
+
+	if ((rv = nni_http_server_init(&l->server, url)) != 0) {
 		ws_listener_free(l);
 		return (rv);
 	}
 
-	l->fragsize      = WS_DEF_MAXTXFRAME;
-	l->maxframe      = WS_DEF_MAXRXFRAME;
-	l->recvmax       = WS_DEF_RECVMAX;
-	l->isstream      = true;
-	l->ops.sl_free   = ws_listener_free;
-	l->ops.sl_close  = ws_listener_close;
-	l->ops.sl_accept = ws_listener_accept;
-	l->ops.sl_listen = ws_listener_listen;
-	l->ops.sl_set    = ws_listener_set;
-	l->ops.sl_get    = ws_listener_get;
-	*wslp            = (void *) l;
-	return (0);
+	l->fragsize       = WS_DEF_MAXTXFRAME;
+	l->maxframe       = WS_DEF_MAXRXFRAME;
+	l->recvmax        = WS_DEF_RECVMAX;
+	l->isstream       = true;
+	l->ops.sl_free    = ws_listener_free;
+	l->ops.sl_close   = ws_listener_close;
+	l->ops.sl_stop    = ws_listener_stop;
+	l->ops.sl_accept  = ws_listener_accept;
+	l->ops.sl_listen  = ws_listener_listen;
+	l->ops.sl_set     = ws_listener_set;
+	l->ops.sl_get     = ws_listener_get;
+	l->ops.sl_get_tls = ws_listener_get_tls;
+	l->ops.sl_set_tls = ws_listener_set_tls;
+	*wslp             = (void *) l;
+	return (NNG_OK);
 }
 
 void
@@ -2198,17 +2535,14 @@ ws_conn_cb(void *arg)
 	nni_ws_dialer *d;
 	nni_ws        *ws;
 	nni_aio       *uaio;
-	nni_http_conn *http;
-	nni_http_req  *req = NULL;
-	int            rv;
+	nng_err        rv;
 	uint8_t        raw[16];
-	char           wskey[25];
 	ws_header     *hdr;
 
 	ws = arg;
 
 	d = ws->dialer;
-	if ((rv = nni_aio_result(ws->connaio)) != 0) {
+	if ((rv = nni_aio_result(&ws->connaio)) != NNG_OK) {
 		nni_mtx_lock(&ws->mtx);
 		if ((uaio = ws->useraio) != NULL) {
 			ws->useraio = NULL;
@@ -2230,13 +2564,12 @@ ws_conn_cb(void *arg)
 		return;
 	}
 
+	ws->http = nni_aio_get_output(&ws->connaio, 0);
 	nni_mtx_lock(&ws->mtx);
 	uaio = ws->useraio;
-	http = nni_aio_get_output(ws->connaio, 0);
-	nni_aio_set_output(ws->connaio, 0, NULL);
+	nni_aio_set_output(&ws->connaio, 0, NULL);
 	if (uaio == NULL) {
 		// This request was canceled for some reason.
-		nni_http_conn_fini(http);
 		nni_mtx_unlock(&ws->mtx);
 		ws_reap(ws);
 		return;
@@ -2245,47 +2578,80 @@ ws_conn_cb(void *arg)
 	for (int i = 0; i < 16; i++) {
 		raw[i] = (uint8_t) nni_random();
 	}
-	nni_base64_encode(raw, 16, wskey, 24);
-	wskey[24] = '\0';
+	nni_base64_encode(raw, 16, ws->keybuf, 24);
+	ws->keybuf[24] = '\0';
 
-#define SETH(h, v) nni_http_req_set_header(req, h, v)
-	if ((rv != 0) || ((rv = nni_http_req_alloc(&req, d->url)) != 0) ||
-	    ((rv = SETH("Upgrade", "websocket")) != 0) ||
-	    ((rv = SETH("Connection", "Upgrade")) != 0) ||
-	    ((rv = SETH("Sec-WebSocket-Key", wskey)) != 0) ||
-	    ((rv = SETH("Sec-WebSocket-Version", "13")) != 0)) {
+	if ((rv = nni_http_set_uri(
+	         ws->http, ws->url->u_path, ws->url->u_query)) != 0) {
 		goto err;
 	}
 
-	if ((d->proto != NULL) &&
-	    ((rv = SETH("Sec-WebSocket-Protocol", d->proto)) != 0)) {
-		goto err;
+	nni_http_set_static_header(
+	    ws->http, &ws->hdrs.connection, "Connection", "Upgrade");
+	nni_http_set_static_header(
+	    ws->http, &ws->hdrs.upgrade, "Upgrade", "websocket");
+	nni_http_set_static_header(
+	    ws->http, &ws->hdrs.wskey, "Sec-WebSocket-Key", ws->keybuf);
+	nni_http_set_static_header(
+	    ws->http, &ws->hdrs.wsversion, "Sec-WebSocket-Version", "13");
+
+	// Scalability Protocol sockets require their subprotocol for a valid
+	// handshake.  Raw streams, on the other hand, use this as a
+	// user-supplied header and must not disclose it across an origin
+	// change.
+	if ((d->proto != NULL) && (ws->send_headers || !ws->isstream)) {
+		nni_http_set_static_header(ws->http, &ws->hdrs.wsproto,
+		    "Sec-WebSocket-Protocol", d->proto);
 	}
 
-	NNI_LIST_FOREACH (&d->headers, hdr) {
-		if ((rv = SETH(hdr->name, hdr->value)) != 0) {
-			goto err;
+	if (ws->send_headers) {
+		NNI_LIST_FOREACH (&d->headers, hdr) {
+			if ((rv = nni_http_set_header(
+			         ws->http, hdr->name, hdr->value)) != 0) {
+				goto err;
+			}
 		}
 	}
-#undef SETH
 
-	ws->http = http;
-	ws->req  = req;
-
-	nni_http_write_req(http, req, ws->httpaio);
+	nni_http_write_req(ws->http, &ws->httpaio);
 	nni_mtx_unlock(&ws->mtx);
 	return;
 
 err:
 	nni_aio_finish_error(uaio, rv);
 	nni_mtx_unlock(&ws->mtx);
-	if (http != NULL) {
-		nni_http_conn_fini(http);
-	}
-	if (req != NULL) {
-		nni_http_req_free(req);
-	}
 	ws_reap(ws);
+}
+
+static void
+ws_dialer_close(void *arg)
+{
+	nni_ws_dialer *d = arg;
+	nni_ws        *ws;
+	nni_mtx_lock(&d->mtx);
+	if (d->closed) {
+		nni_mtx_unlock(&d->mtx);
+		return;
+	}
+	d->closed = true;
+	NNI_LIST_FOREACH (&d->wspend, ws) {
+		nni_aio_close(&ws->connaio);
+		nni_aio_close(&ws->httpaio);
+	}
+	nni_mtx_unlock(&d->mtx);
+}
+
+static void
+ws_dialer_stop(void *arg)
+{
+	nni_ws_dialer *d = arg;
+
+	ws_dialer_close(d);
+	nni_mtx_lock(&d->mtx);
+	while (!nni_list_empty(&d->wspend)) {
+		nni_cv_wait(&d->cv);
+	}
+	nni_mtx_unlock(&d->mtx);
 }
 
 static void
@@ -2294,11 +2660,7 @@ ws_dialer_free(void *arg)
 	nni_ws_dialer *d = arg;
 	ws_header     *hdr;
 
-	nni_mtx_lock(&d->mtx);
-	while (!nni_list_empty(&d->wspend)) {
-		nni_cv_wait(&d->cv);
-	}
-	nni_mtx_unlock(&d->mtx);
+	ws_dialer_stop(d);
 
 	nni_strfree(d->proto);
 	while ((hdr = nni_list_first(&d->headers)) != NULL) {
@@ -2319,32 +2681,14 @@ ws_dialer_free(void *arg)
 }
 
 static void
-ws_dialer_close(void *arg)
-{
-	nni_ws_dialer *d = arg;
-	nni_ws        *ws;
-	nni_mtx_lock(&d->mtx);
-	if (d->closed) {
-		nni_mtx_unlock(&d->mtx);
-		return;
-	}
-	d->closed = true;
-	NNI_LIST_FOREACH (&d->wspend, ws) {
-		nni_aio_close(ws->connaio);
-		nni_aio_close(ws->httpaio);
-	}
-	nni_mtx_unlock(&d->mtx);
-}
-
-static void
-ws_dial_cancel(nni_aio *aio, void *arg, int rv)
+ws_dial_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
 	nni_ws *ws = arg;
 
 	nni_mtx_lock(&ws->mtx);
 	if (aio == ws->useraio) {
-		nni_aio_abort(ws->connaio, rv);
-		nni_aio_abort(ws->httpaio, rv);
+		nni_aio_abort(&ws->connaio, rv);
+		nni_aio_abort(&ws->httpaio, rv);
 		ws->useraio = NULL;
 		nni_aio_finish_error(aio, rv);
 	}
@@ -2358,9 +2702,7 @@ ws_dialer_dial(void *arg, nni_aio *aio)
 	nni_ws        *ws;
 	int            rv;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
+	nni_aio_reset(aio);
 	if ((rv = ws_init(&ws)) != 0) {
 		nni_aio_finish_error(aio, rv);
 		return;
@@ -2372,9 +2714,8 @@ ws_dialer_dial(void *arg, nni_aio *aio)
 		ws_reap(ws);
 		return;
 	}
-	if ((rv = nni_aio_schedule(aio, ws_dial_cancel, ws)) != 0) {
+	if (!nni_aio_start(aio, ws_dial_cancel, ws)) {
 		nni_mtx_unlock(&d->mtx);
-		nni_aio_finish_error(aio, rv);
 		ws_reap(ws);
 		return;
 	}
@@ -2386,15 +2727,18 @@ ws_dialer_dial(void *arg, nni_aio *aio)
 	ws->recv_text = d->recv_text;
 	ws->send_text = d->send_text;
 	nni_list_append(&d->wspend, ws);
-	nni_http_client_connect(d->client, ws->connaio);
+	ws->url          = d->url;
+	ws->client       = d->client;
+	ws->send_headers = true;
+	nni_http_client_connect(ws->client, &ws->connaio);
 	nni_mtx_unlock(&d->mtx);
 }
 
-static int
+static nng_err
 ws_dialer_set_msgmode(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 	bool           b;
 
 	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == 0) {
@@ -2405,14 +2749,42 @@ ws_dialer_set_msgmode(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
+ws_dialer_set_follow_redirects(
+    void *arg, const void *buf, size_t sz, nni_type t)
+{
+	nni_ws_dialer *d = arg;
+	nng_err        rv;
+	bool           value;
+
+	if ((rv = nni_copyin_bool(&value, buf, sz, t)) == NNG_OK) {
+		nni_mtx_lock(&d->mtx);
+		d->follow_redirects = value;
+		nni_mtx_unlock(&d->mtx);
+	}
+	return (rv);
+}
+
+static nng_err
+ws_dialer_get_follow_redirects(void *arg, void *buf, size_t *szp, nni_type t)
+{
+	nni_ws_dialer *d = arg;
+	nng_err        rv;
+
+	nni_mtx_lock(&d->mtx);
+	rv = nni_copyout_bool(d->follow_redirects, buf, szp, t);
+	nni_mtx_unlock(&d->mtx);
+	return (rv);
+}
+
+static nng_err
 ws_dialer_set_recv_text(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 	bool           b;
 
-	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == 0) {
+	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&d->mtx);
 		d->recv_text = b;
 		nni_mtx_unlock(&d->mtx);
@@ -2420,14 +2792,14 @@ ws_dialer_set_recv_text(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_set_send_text(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 	bool           b;
 
-	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == 0) {
+	if ((rv = nni_copyin_bool(&b, buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&d->mtx);
 		d->send_text = b;
 		nni_mtx_unlock(&d->mtx);
@@ -2435,17 +2807,17 @@ ws_dialer_set_send_text(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_set_size(
     nni_ws_dialer *d, size_t *valp, const void *buf, size_t sz, nni_type t)
 {
-	size_t val;
-	int    rv;
+	size_t  val;
+	nng_err rv;
 
 	// Max size is limited to 4 GB, but you really never want to have
 	// to have a larger value.  If you think you need that, you're doing it
 	// wrong.  You *can* set the size to 0 for unlimited.
-	if ((rv = nni_copyin_size(&val, buf, sz, 0, NNI_MAXSZ, t)) == 0) {
+	if ((rv = nni_copyin_size(&val, buf, sz, 0, NNI_MAXSZ, t)) == NNG_OK) {
 		nni_mtx_lock(&d->mtx);
 		*valp = val;
 		nni_mtx_unlock(&d->mtx);
@@ -2453,7 +2825,7 @@ ws_dialer_set_size(
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_get_size(
     nni_ws_dialer *d, size_t *valp, void *buf, size_t *szp, nni_type t)
 {
@@ -2464,69 +2836,55 @@ ws_dialer_get_size(
 	return (nni_copyout_size(val, buf, szp, t));
 }
 
-static int
+static nng_err
 ws_dialer_set_maxframe(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
 	return (ws_dialer_set_size(d, &d->maxframe, buf, sz, t));
 }
 
-static int
+static nng_err
 ws_dialer_get_maxframe(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_dialer *d = arg;
 	return (ws_dialer_get_size(d, &d->maxframe, buf, szp, t));
 }
 
-static int
+static nng_err
 ws_dialer_set_fragsize(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
 	return (ws_dialer_set_size(d, &d->fragsize, buf, sz, t));
 }
 
-static int
+static nng_err
 ws_dialer_get_fragsize(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_dialer *d = arg;
 	return (ws_dialer_get_size(d, &d->fragsize, buf, szp, t));
 }
 
-static int
+static nng_err
 ws_dialer_set_recvmax(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
 	return (ws_dialer_set_size(d, &d->recvmax, buf, sz, t));
 }
 
-static int
+static nng_err
 ws_dialer_get_recvmax(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_dialer *d = arg;
 	return (ws_dialer_get_size(d, &d->recvmax, buf, szp, t));
 }
 
-static int
-ws_dialer_set_req_headers(void *arg, const void *buf, size_t sz, nni_type t)
-{
-	nni_ws_dialer *d = arg;
-	int            rv;
-
-	if ((rv = ws_check_string(buf, sz, t)) == 0) {
-		nni_mtx_lock(&d->mtx);
-		rv = ws_set_headers(&d->headers, buf);
-		nni_mtx_unlock(&d->mtx);
-	}
-	return (rv);
-}
-
-static int
+static nng_err
 ws_dialer_set_proto(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 
-	if ((rv = ws_check_string(buf, sz, t)) == 0) {
+	if ((rv = ws_check_string(buf, sz, t)) == NNG_OK) {
 		char *ns;
 		if ((ns = nni_strdup(buf)) == NULL) {
 			rv = NNG_ENOMEM;
@@ -2542,33 +2900,33 @@ ws_dialer_set_proto(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_get_proto(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 	nni_mtx_lock(&d->mtx);
 	rv = nni_copyout_str(d->proto != NULL ? d->proto : "", buf, szp, t);
 	nni_mtx_unlock(&d->mtx);
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_get_recv_text(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 	nni_mtx_lock(&d->mtx);
 	rv = nni_copyout_bool(d->recv_text, buf, szp, t);
 	nni_mtx_unlock(&d->mtx);
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_get_send_text(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 	nni_mtx_lock(&d->mtx);
 	rv = nni_copyout_bool(d->send_text, buf, szp, t);
 	nni_mtx_unlock(&d->mtx);
@@ -2579,6 +2937,11 @@ static const nni_option ws_dialer_options[] = {
 	{
 	    .o_name = NNI_OPT_WS_MSGMODE,
 	    .o_set  = ws_dialer_set_msgmode,
+	},
+	{
+	    .o_name = NNG_OPT_WS_FOLLOW_REDIRECTS,
+	    .o_set  = ws_dialer_set_follow_redirects,
+	    .o_get  = ws_dialer_get_follow_redirects,
 	},
 	{
 	    .o_name = NNG_OPT_WS_RECVMAXFRAME,
@@ -2594,11 +2957,6 @@ static const nni_option ws_dialer_options[] = {
 	    .o_name = NNG_OPT_RECVMAXSZ,
 	    .o_set  = ws_dialer_set_recvmax,
 	    .o_get  = ws_dialer_get_recvmax,
-	},
-	{
-	    .o_name = NNG_OPT_WS_REQUEST_HEADERS,
-	    .o_set  = ws_dialer_set_req_headers,
-	    // XXX: Get not implemented yet; likely of marginal value.
 	},
 	{
 	    .o_name = NNG_OPT_WS_PROTOCOL,
@@ -2621,13 +2979,13 @@ static const nni_option ws_dialer_options[] = {
 	},
 };
 
-static int
+static nng_err
 ws_dialer_set_header(
     nni_ws_dialer *d, const char *name, const void *buf, size_t sz, nni_type t)
 {
-	int rv;
-	name += strlen(NNG_OPT_WS_REQUEST_HEADER);
-	if ((rv = ws_check_string(buf, sz, t)) == 0) {
+	nng_err rv;
+	name += strlen(NNG_OPT_WS_HEADER);
+	if ((rv = ws_check_string(buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&d->mtx);
 		rv = ws_set_header(&d->headers, name, buf);
 		nni_mtx_unlock(&d->mtx);
@@ -2635,12 +2993,12 @@ ws_dialer_set_header(
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_set(
     void *arg, const char *name, const void *buf, size_t sz, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 
 	rv = nni_setopt(ws_dialer_options, name, d, buf, sz, t);
 	if (rv == NNG_ENOTSUP) {
@@ -2648,18 +3006,18 @@ ws_dialer_set(
 	}
 
 	if (rv == NNG_ENOTSUP) {
-		if (startswith(name, NNG_OPT_WS_REQUEST_HEADER)) {
+		if (startswith(name, NNG_OPT_WS_HEADER)) {
 			rv = ws_dialer_set_header(d, name, buf, sz, t);
 		}
 	}
 	return (rv);
 }
 
-static int
+static nng_err
 ws_dialer_get(void *arg, const char *name, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws_dialer *d = arg;
-	int            rv;
+	nng_err        rv;
 
 	rv = nni_getopt(ws_dialer_options, name, d, buf, szp, t);
 	if (rv == NNG_ENOTSUP) {
@@ -2668,17 +3026,47 @@ ws_dialer_get(void *arg, const char *name, void *buf, size_t *szp, nni_type t)
 	return (rv);
 }
 
-int
+static nng_err
+ws_dialer_get_tls(void *arg, nng_tls_config **cfgp)
+{
+	nni_ws_dialer *d = arg;
+	return (nni_http_client_get_tls(d->client, cfgp));
+}
+
+static nng_err
+ws_dialer_set_tls(void *arg, nng_tls_config *cfg)
+{
+	nni_ws_dialer *d = arg;
+	return (nni_http_client_set_tls(d->client, cfg));
+}
+
+static nng_err
+ws_dialer_bind(void *arg, const nng_sockaddr *sa)
+{
+	nni_ws_dialer *d = arg;
+	nng_err        rv;
+
+	if ((rv = nni_http_client_bind(d->client, sa)) == NNG_OK) {
+		nni_mtx_lock(&d->mtx);
+		d->bindaddr = *sa;
+		d->bound    = true;
+		nni_mtx_unlock(&d->mtx);
+	}
+	return (rv);
+}
+
+nng_err
 nni_ws_dialer_alloc(nng_stream_dialer **dp, const nng_url *url)
 {
 	nni_ws_dialer *d;
-	int            rv;
+	nng_err        rv;
 
 	if ((d = NNI_ALLOC_STRUCT(d)) == NULL) {
 		return (NNG_ENOMEM);
 	}
 	NNI_LIST_INIT(&d->headers, ws_header, node);
 	NNI_LIST_INIT(&d->wspend, nni_ws, node);
+	NNI_LIST_INIT(&d->headers, ws_header, node);
 	nni_mtx_init(&d->mtx);
 	nni_cv_init(&d->cv, &d->mtx);
 
@@ -2696,13 +3084,17 @@ nni_ws_dialer_alloc(nng_stream_dialer **dp, const nng_url *url)
 	d->maxframe = WS_DEF_MAXRXFRAME;
 	d->fragsize = WS_DEF_MAXTXFRAME;
 
-	d->ops.sd_free  = ws_dialer_free;
-	d->ops.sd_close = ws_dialer_close;
-	d->ops.sd_dial  = ws_dialer_dial;
-	d->ops.sd_set   = ws_dialer_set;
-	d->ops.sd_get   = ws_dialer_get;
-	*dp             = (void *) d;
-	return (0);
+	d->ops.sd_free    = ws_dialer_free;
+	d->ops.sd_close   = ws_dialer_close;
+	d->ops.sd_stop    = ws_dialer_stop;
+	d->ops.sd_dial    = ws_dialer_dial;
+	d->ops.sd_bind    = ws_dialer_bind;
+	d->ops.sd_set     = ws_dialer_set;
+	d->ops.sd_get     = ws_dialer_get;
+	d->ops.sd_set_tls = ws_dialer_set_tls;
+	d->ops.sd_get_tls = ws_dialer_get_tls;
+	*dp               = (void *) d;
+	return (NNG_OK);
 }
 
 // Dialer does not get a hook chance, as it can examine the request
@@ -2731,9 +3123,7 @@ ws_str_send(void *arg, nni_aio *aio)
 	int       rv;
 	ws_frame *frame;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
+	nni_aio_reset(aio);
 
 	if (!ws->isstream) {
 		nni_msg *msg;
@@ -2776,9 +3166,8 @@ ws_str_send(void *arg, nni_aio *aio)
 		ws_frame_fini(frame);
 		return;
 	}
-	if ((rv = nni_aio_schedule(aio, ws_write_cancel, ws)) != 0) {
+	if (!nni_aio_start(aio, ws_write_cancel, ws)) {
 		nni_mtx_unlock(&ws->mtx);
-		nni_aio_finish_error(aio, rv);
 		ws_frame_fini(frame);
 		return;
 	}
@@ -2793,15 +3182,11 @@ static void
 ws_str_recv(void *arg, nng_aio *aio)
 {
 	nni_ws *ws = arg;
-	int     rv;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
+	nni_aio_reset(aio);
 	nni_mtx_lock(&ws->mtx);
-	if ((rv = nni_aio_schedule(aio, ws_read_cancel, ws)) != 0) {
+	if (!nni_aio_start(aio, ws_read_cancel, ws)) {
 		nni_mtx_unlock(&ws->mtx);
-		nni_aio_finish_error(aio, rv);
 		return;
 	}
 	nni_list_append(&ws->recvq, aio);
@@ -2813,38 +3198,14 @@ ws_str_recv(void *arg, nng_aio *aio)
 	nni_mtx_unlock(&ws->mtx);
 }
 
-static int
-ws_get_request_headers(void *arg, void *buf, size_t *szp, nni_type t)
-{
-	nni_ws *ws = arg;
-	nni_mtx_lock(&ws->mtx);
-	if (ws->reqhdrs == NULL) {
-		ws->reqhdrs = nni_http_req_headers(ws->req);
-	}
-	nni_mtx_unlock(&ws->mtx);
-	return (nni_copyout_str(ws->reqhdrs, buf, szp, t));
-}
-
-static int
-ws_get_response_headers(void *arg, void *buf, size_t *szp, nni_type t)
-{
-	nni_ws *ws = arg;
-	nni_mtx_lock(&ws->mtx);
-	if (ws->reshdrs == NULL) {
-		ws->reshdrs = nni_http_res_headers(ws->res);
-	}
-	nni_mtx_unlock(&ws->mtx);
-	return (nni_copyout_str(ws->reshdrs, buf, szp, t));
-}
-
-static int
+static nng_err
 ws_get_request_uri(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws *ws = arg;
-	return (nni_copyout_str(nni_http_req_get_uri(ws->req), buf, szp, t));
+	return (nni_copyout_str(nni_http_get_uri(ws->http), buf, szp, t));
 }
 
-static int
+static nng_err
 ws_get_recv_text(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws *ws = arg;
@@ -2856,7 +3217,7 @@ ws_get_recv_text(void *arg, void *buf, size_t *szp, nni_type t)
 	return (nni_copyout_bool(b, buf, szp, t));
 }
 
-static int
+static nng_err
 ws_get_send_text(void *arg, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws *ws = arg;
@@ -2868,15 +3229,61 @@ ws_get_send_text(void *arg, void *buf, size_t *szp, nni_type t)
 	return (nni_copyout_bool(b, buf, szp, t));
 }
 
+static nng_err
+ws_get_next_header(void *arg, void *buf, size_t *szp, nni_type t)
+{
+	nni_ws *ws = arg;
+	bool    b;
+
+	if (t != NNI_TYPE_BOOL) {
+		return (NNG_EBADTYPE);
+	}
+	nni_mtx_lock(&ws->mtx);
+	b = nng_http_next_header(
+	    ws->http, &ws->curhdrkey, &ws->curhdrval, &ws->nexthdr);
+	nni_mtx_unlock(&ws->mtx);
+	return (nni_copyout_bool(b, buf, szp, t));
+}
+
+static nng_err
+ws_get_reset_header(void *arg, void *buf, size_t *szp, nni_type t)
+{
+	nni_ws *ws = arg;
+
+	if (t != NNI_TYPE_BOOL) {
+		return (NNG_EBADTYPE);
+	}
+	nni_mtx_lock(&ws->mtx);
+	ws->nexthdr = NULL;
+	nni_mtx_unlock(&ws->mtx);
+	return (nni_copyout_bool(true, buf, szp, t));
+}
+
+static nng_err
+ws_get_header_key(void *arg, void *buf, size_t *szp, nni_type t)
+{
+	nni_ws     *ws = arg;
+	const char *s;
+
+	nni_mtx_lock(&ws->mtx);
+	s = ws->curhdrkey;
+	nni_mtx_unlock(&ws->mtx);
+	return (nni_copyout_str(s, buf, szp, t));
+}
+
+static nng_err
+ws_get_header_val(void *arg, void *buf, size_t *szp, nni_type t)
+{
+	nni_ws     *ws = arg;
+	const char *s;
+
+	nni_mtx_lock(&ws->mtx);
+	s = ws->curhdrval;
+	nni_mtx_unlock(&ws->mtx);
+	return (nni_copyout_str(s, buf, szp, t));
+}
+
 static const nni_option ws_options[] = {
-	{
-	    .o_name = NNG_OPT_WS_REQUEST_HEADERS,
-	    .o_get  = ws_get_request_headers,
-	},
-	{
-	    .o_name = NNG_OPT_WS_RESPONSE_HEADERS,
-	    .o_get  = ws_get_response_headers,
-	},
 	{
 	    .o_name = NNG_OPT_WS_REQUEST_URI,
 	    .o_get  = ws_get_request_uri,
@@ -2890,68 +3297,31 @@ static const nni_option ws_options[] = {
 	    .o_get  = ws_get_send_text,
 	},
 	{
+	    .o_name = NNG_OPT_WS_HEADER_NEXT,
+	    .o_get  = ws_get_next_header,
+	},
+	{
+	    .o_name = NNG_OPT_WS_HEADER_RESET,
+	    .o_get  = ws_get_reset_header,
+	},
+	{
+	    .o_name = NNG_OPT_WS_HEADER_KEY,
+	    .o_get  = ws_get_header_key,
+	},
+	{
+	    .o_name = NNG_OPT_WS_HEADER_VALUE,
+	    .o_get  = ws_get_header_val,
+	},
+	{
 	    .o_name = NULL,
 	},
 };
 
-static int
-ws_str_set(void *arg, const char *nm, const void *buf, size_t sz, nni_type t)
-{
-	nni_ws *ws = arg;
-	int     rv;
-
-	// Headers can only be set.
-	nni_mtx_lock(&ws->mtx);
-	if (ws->closed) {
-		nni_mtx_unlock(&ws->mtx);
-		return (NNG_ECLOSED);
-	}
-	nni_mtx_unlock(&ws->mtx);
-	rv = nni_http_conn_setopt(ws->http, nm, buf, sz, t);
-	if (rv == NNG_ENOTSUP) {
-		rv = nni_setopt(ws_options, nm, ws, buf, sz, t);
-	}
-	if (rv == NNG_ENOTSUP) {
-		if (startswith(nm, NNG_OPT_WS_REQUEST_HEADER) ||
-		    startswith(nm, NNG_OPT_WS_RESPONSE_HEADER)) {
-			return (NNG_EREADONLY);
-		}
-	}
-
-	return (rv);
-}
-
-static int
-ws_get_req_header(
-    nni_ws *ws, const char *nm, void *buf, size_t *szp, nni_type t)
-{
-	const char *s;
-	nm += strlen(NNG_OPT_WS_REQUEST_HEADER);
-	s = nni_http_req_get_header(ws->req, nm);
-	if (s == NULL) {
-		return (NNG_ENOENT);
-	}
-	return (nni_copyout_str(s, buf, szp, t));
-}
-
-static int
-ws_get_res_header(
-    nni_ws *ws, const char *nm, void *buf, size_t *szp, nni_type t)
-{
-	const char *s;
-	nm += strlen(NNG_OPT_WS_RESPONSE_HEADER);
-	s = nni_http_res_get_header(ws->res, nm);
-	if (s == NULL) {
-		return (NNG_ENOENT);
-	}
-	return (nni_copyout_str(s, buf, szp, t));
-}
-
-static int
+static nng_err
 ws_str_get(void *arg, const char *nm, void *buf, size_t *szp, nni_type t)
 {
 	nni_ws *ws = arg;
-	int     rv;
+	nng_err rv;
 
 	nni_mtx_lock(&ws->mtx);
 	if (ws->closed) {
@@ -2965,11 +3335,44 @@ ws_str_get(void *arg, const char *nm, void *buf, size_t *szp, nni_type t)
 	}
 	// Check for generic headers...
 	if (rv == NNG_ENOTSUP) {
-		if (startswith(nm, NNG_OPT_WS_REQUEST_HEADER)) {
-			rv = ws_get_req_header(ws, nm, buf, szp, t);
-		} else if (startswith(nm, NNG_OPT_WS_RESPONSE_HEADER)) {
-			rv = ws_get_res_header(ws, nm, buf, szp, t);
+		const char *val;
+
+		if (startswith(nm, NNG_OPT_WS_HEADER)) {
+			val = nng_http_get_header(
+			    ws->http, nm + strlen(NNG_OPT_WS_HEADER));
+			if (val == NULL) {
+				return (NNG_ENOENT);
+			}
+			return (nni_copyout_str(val, buf, szp, t));
 		}
 	}
 	return (rv);
+}
+
+static nng_err
+ws_str_peer_cert(void *arg, nng_tls_cert **certp)
+{
+	nni_ws *ws = arg;
+
+	nni_mtx_lock(&ws->mtx);
+	if (ws->closed) {
+		nni_mtx_unlock(&ws->mtx);
+		return (NNG_ECLOSED);
+	}
+	nni_mtx_unlock(&ws->mtx);
+	return (nni_http_conn_peer_cert(ws->http, certp));
+}
+
+static const nng_sockaddr *
+ws_str_peer_addr(void *arg)
+{
+	nni_ws *ws = arg;
+	return (nni_http_peer_addr(ws->http));
+}
+
+static const nng_sockaddr *
+ws_str_self_addr(void *arg)
+{
+	nni_ws *ws = arg;
+	return (nni_http_self_addr(ws->http));
 }

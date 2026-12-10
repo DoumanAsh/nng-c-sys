@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 // Copyright 2018 Devolutions <info@devolutions.net>
 //
@@ -20,6 +20,8 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "defs.h"
 
 // These are the APIs that a platform must implement to support nng.
 
@@ -47,11 +49,6 @@
 // for abnormal programs on the platform, such as calling abort().
 extern void nni_plat_abort(void);
 
-// nni_plat_println is used to emit debug messages.  Typically this is used
-// during core debugging, or to emit panic messages.  Message content will
-// not contain newlines, but the output will add them.
-extern void nni_plat_println(const char *);
-
 // nni_plat_printf is like printf.  It should conform to C99 standard printf,
 // but is a function to allow platform ports to redirect.  It should go to
 // the same place that nni_plat_println does.
@@ -60,10 +57,9 @@ extern void nni_plat_printf(const char *, ...);
 // nni_plat_strerror allows the platform to use additional error messages
 // for additional error codes.  The err code passed in should be the
 // equivalent of errno or GetLastError, without the NNG_ESYSERR component.
-// The platform should make sure that the returned value will be valid
-// after the call returns.  (If necessary, thread-local storage can be
-// used.)
-extern const char *nni_plat_strerror(int);
+// The returned string is allocated with nni_strdup or nni_asprintf and
+// must be freed with nni_strfree. Returns NULL on allocation failure.
+extern char *nni_plat_strerror(int);
 
 //
 // Memory Management
@@ -88,11 +84,9 @@ extern void *nni_zalloc(size_t);
 // Most implementations can just call free() here.
 extern void nni_free(void *, size_t);
 
-typedef struct nni_plat_mtx    nni_plat_mtx;
-typedef struct nni_plat_rwlock nni_plat_rwlock;
-typedef struct nni_plat_cv     nni_plat_cv;
-typedef struct nni_plat_thr    nni_plat_thr;
-typedef struct nni_rwlock      nni_rwlock;
+typedef struct nni_plat_mtx nni_plat_mtx;
+typedef struct nni_plat_cv  nni_plat_cv;
+typedef struct nni_plat_thr nni_plat_thr;
 
 //
 // Threading & Synchronization Support
@@ -113,15 +107,6 @@ extern void nni_plat_mtx_lock(nni_plat_mtx *);
 // nni_plat_mtx_unlock unlocks the mutex.  This can only be performed by the
 // thread that owned the mutex.
 extern void nni_plat_mtx_unlock(nni_plat_mtx *);
-
-// read/write locks - these work like mutexes except that multiple readers
-// can acquire the lock.  These are not safe for recursive use, and it is
-// unspecified whether any measures are provided to prevent starvation.
-extern void nni_rwlock_init(nni_rwlock *);
-extern void nni_rwlock_fini(nni_rwlock *);
-extern void nni_rwlock_rdlock(nni_rwlock *);
-extern void nni_rwlock_wrlock(nni_rwlock *);
-extern void nni_rwlock_unlock(nni_rwlock *);
 
 // nni_plat_cv_init initializes a condition variable.  We require a mutex be
 // supplied with it, and that mutex must always be held when performing any
@@ -202,8 +187,6 @@ extern void     nni_atomic_sub64(nni_atomic_u64 *, uint64_t);
 extern uint64_t nni_atomic_get64(nni_atomic_u64 *);
 extern void     nni_atomic_set64(nni_atomic_u64 *, uint64_t);
 extern uint64_t nni_atomic_swap64(nni_atomic_u64 *, uint64_t);
-extern uint64_t nni_atomic_dec64_nv(nni_atomic_u64 *);
-extern void     nni_atomic_inc64(nni_atomic_u64 *);
 
 // nni_atomic_cas64 is a compare and swap.  The second argument is the
 // value to compare against, and the third is the new value. Returns
@@ -223,6 +206,16 @@ extern void nni_atomic_sub(nni_atomic_int *, int);
 extern int  nni_atomic_get(nni_atomic_int *);
 extern void nni_atomic_set(nni_atomic_int *, int);
 extern int  nni_atomic_swap(nni_atomic_int *, int);
+
+// These are used with acquire release semantics.
+// Used for pollers in the POSIX code. They return the previous value.
+extern int nni_atomic_or(nni_atomic_int *, int);
+extern int nni_atomic_and(nni_atomic_int *, int);
+
+// These versions are tuned for use as reference
+// counters. Relaxed order when possible to increase
+// reference count, acquire-release order for dropping
+// it (where we need to check the value).
 extern int  nni_atomic_dec_nv(nni_atomic_int *);
 extern void nni_atomic_dec(nni_atomic_int *);
 extern void nni_atomic_inc(nni_atomic_int *);
@@ -263,18 +256,11 @@ extern void nni_msleep(nni_duration);
 uint32_t nni_random(void);
 
 // nni_plat_init is called to allow the platform the chance to
-// do any necessary initialization.  This routine MUST be idempotent,
-// and thread-safe, and will be called before any other API calls, and
-// may be called at any point thereafter.  It is permitted to return
-// an error if some critical failure initializing the platform occurs,
-// but once this succeeds, all future calls must succeed as well, unless
-// nni_plat_fini has been called.
-//
-// The function argument should be called if the platform has not initialized
-// (i.e. exactly once), and its result passed back to the caller.  If it
-// does not return 0 (success), then it may be called again to try to
-// initialize the platform again at a later date.
-extern int nni_plat_init(int (*)(void));
+// do any necessary initialization.  This will be called before any other API
+// calls. It is permitted to return an error if some critical failure
+// initializing the platform occurs. On failure, it must release any
+// resources acquired; nni_plat_fini is only called after successful init.
+extern int nni_plat_init(nng_init_params *);
 
 // nni_plat_fini is called to clean up resources.  It is intended to
 // be called as the last thing executed in the library, and no other functions
@@ -303,6 +289,8 @@ extern void nni_tcp_dialer_fini(nni_tcp_dialer *);
 // Further operations on it should return NNG_ECLOSED.
 // Any in-progress connection will be aborted.
 extern void nni_tcp_dialer_close(nni_tcp_dialer *);
+extern void nni_tcp_dialer_stop(nni_tcp_dialer *);
+extern int  nni_tcp_dialer_bind(nni_tcp_dialer *, const nng_sockaddr *);
 
 // nni_tcp_dial attempts to create an outgoing connection,
 // asynchronously, to the address in the aio. On success, the first (and only)
@@ -317,52 +305,30 @@ extern int nni_tcp_dialer_set(
 extern int nni_tcp_dialer_get(
     nni_tcp_dialer *, const char *, void *, size_t *, nni_type);
 
-// nni_tcp_listener_init creates a new listener object, unbound.
-extern int nni_tcp_listener_init(nni_tcp_listener **);
+// nni_resolv_item (and nni_resolv) are used to perform a DNS lookup.
+// The item is just a container for common arguments to the resolver.
+// The host and sockaddr pointers need to remain valid until the
+// resolution is complete (as indicated by completion of the aio.)
+typedef struct nni_resolv_item {
+	int           ri_family;  // address family, NNG_AF_INET/NNG_AF_INET6
+	bool          ri_passive; // used for bind, permits ri_host to be NULL
+	const char   *ri_host;    // hostname, may be NULL only if ri_passive
+	uint16_t      ri_port;    // port number, native byte order
+	nng_sockaddr *ri_sa;      // where result will be written
 
-// nni_tcp_listener_fini frees the listener and all associated resources.
-// It implicitly closes the listener as well.
-extern void nni_tcp_listener_fini(nni_tcp_listener *);
+} nni_resolv_item;
 
-// nni_tcp_listener_close closes the listener.  This will unbind
-// any bound socket, and further operations will result in NNG_ECLOSED.
-extern void nni_tcp_listener_close(nni_tcp_listener *);
-
-// nni_tcp_listener_listen creates the socket in listening mode, bound
-// to the specified address.
-extern int nni_tcp_listener_listen(nni_tcp_listener *, const nni_sockaddr *);
-
-// nni_tcp_listener_accept accepts in incoming connect, asynchronously.
-// On success, the first (and only) output will be an nni_tcp_conn *
-// associated with the remote peer.
-extern void nni_tcp_listener_accept(nni_tcp_listener *, nni_aio *);
-
-// nni_tcp_listener_set sets an option on the listener.
-extern int nni_tcp_listener_set(
-    nni_tcp_listener *, const char *, const void *, size_t, nni_type);
-
-// nni_tcp_listener_get gets an option from the listener.  The most common
-// use for this is to retrieve the setting of the NNG_OPT_TCP_LOCADDR
-// address after binding to wild card port (0).
-extern int nni_tcp_listener_get(
-    nni_tcp_listener *, const char *, void *, size_t *, nni_type);
-
-// nni_resolv_ip resolves a DNS host and service name asynchronously.
-// The family should be one of NNG_AF_INET, NNG_AF_INET6, or NNG_AF_UNSPEC.
-// The first two constrain the name to those families, while the third will
-// return names of either family.  The passive flag indicates that the
-// name will be used for bind(), otherwise the name will be used with
-// connect().  The host part may be NULL only if passive is true.
-// Symbolic service names will be looked up assuming SOCK_STREAM, so
-// they may not work with UDP.
-extern void nni_resolv_ip(
-    const char *, const char *, int, bool, nng_sockaddr *sa, nni_aio *);
+extern void nni_resolv(nni_resolv_item *, nni_aio *);
 
 // nni_parse_ip parses an IP address, without a port.
 extern int nni_parse_ip(const char *, nng_sockaddr *);
 
 // nni_parse_ip_port parses an IP address with an optional port appended.
 extern int nni_parse_ip_port(const char *, nng_sockaddr *);
+
+// nni_get_port_by_name resolves a name (which may be an ASCII representation
+// of a number) to a port number (the value returned is in native byte order.)
+extern int nni_get_port_by_name(const char *, uint32_t *);
 
 //
 // IPC (UNIX Domain Sockets & Named Pipes) Support.
@@ -375,8 +341,11 @@ typedef struct nni_ipc_listener nni_ipc_listener;
 // IPC is so different from platform to platform.  The following should
 // be implemented.  If IPC isn't supported, all of these functions should
 // be stubs that just return NNG_ENOTSUP.
-extern int nni_ipc_dialer_alloc(nng_stream_dialer **, const nng_url *);
-extern int nni_ipc_listener_alloc(nng_stream_listener **, const nng_url *);
+extern nng_err nni_ipc_dialer_alloc(nng_stream_dialer **, const nng_url *);
+extern nng_err nni_ipc_listener_alloc(nng_stream_listener **, const nng_url *);
+extern nng_err nni_unix_dialer_alloc(nng_stream_dialer **, const nng_url *);
+extern nng_err nni_unix_listener_alloc(
+    nng_stream_listener **, const nng_url *);
 
 //
 // UDP support. UDP is not connection oriented, and only has the notion
@@ -392,7 +361,11 @@ typedef struct nni_plat_udp nni_plat_udp;
 // address specified in the AIO.  The remote address is
 // not used.  The resulting nni_plat_udp structure is returned in the
 // aio's a_pipe.
-extern int nni_plat_udp_open(nni_plat_udp **, nni_sockaddr *);
+extern int nni_plat_udp_open(nni_plat_udp **, const nni_sockaddr *);
+
+// nni_plat_udp_stop stops I/O on the socket, but does not close it
+// or free the underlying data.  May block for callbacks to complete.
+extern void nni_plat_udp_stop(nni_plat_udp *);
 
 // nni_plat_udp_close closes the underlying UDP socket.
 extern void nni_plat_udp_close(nni_plat_udp *);
@@ -452,7 +425,7 @@ extern int nni_plat_udp_sockname(nni_plat_udp *, nni_sockaddr *);
 // in APIs to transport file descriptors, or across a fork/exec boundary (so
 // that child processes may use these with socket to inherit a socket that is
 // connected to the parent.)
-extern int nni_socket_pair(int[2]);
+extern nng_err nni_socket_pair(int[2]);
 
 //
 // File/Store Support
@@ -517,18 +490,6 @@ typedef int (*nni_plat_file_walker)(const char *, void *);
 // with the path name, and the supplied void * argument.
 extern int nni_plat_file_walk(const char *, nni_plat_file_walker, void *, int);
 
-typedef struct nni_plat_flock nni_plat_flock;
-
-// nni_plat_file_lock locks the file.  This usually means open it (creating
-// if it does not exist) and doing a lock operation.  The nni_plat_flock
-// is our handle for the lock, to unlock.  Usually its just a file descriptor,
-// and we can unlock by doing close().  Note that this is a "try-lock"
-// operation -- if the file is already locked then NNG_EBUSY is returned.
-extern int nni_plat_file_lock(const char *path, nni_plat_flock *);
-
-// nni_plat_file_unlock unlocks the previously locked file.
-extern void nni_plat_file_unlock(nni_plat_flock *);
-
 // nni_plat_dir_open attempts to "open a directory" for listing.  The
 // handle for further operations is returned in the first argument, and
 // the directory name is supplied in the second.
@@ -571,9 +532,9 @@ extern const char *nni_plat_file_basename(const char *);
 // Actual platforms we support.  This is included up front so that we can
 // get the specific types that are supplied by the platform.
 #if defined(NNG_PLATFORM_POSIX)
-#include "platform/posix/posix_impl.h"
+#include "../platform/posix/posix_impl.h"
 #elif defined(NNG_PLATFORM_WINDOWS)
-#include "platform/windows/win_impl.h"
+#include "../platform/windows/win_impl.h"
 #else
 #error "unknown platform"
 #endif

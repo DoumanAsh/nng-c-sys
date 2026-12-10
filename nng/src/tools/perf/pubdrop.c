@@ -21,9 +21,6 @@
 // etc.  It actually uses a wild card subscription for now.
 
 #if defined(NNG_HAVE_PUB0) && defined(NNG_HAVE_SUB0)
-#include <nng/protocol/pubsub0/pub.h>
-#include <nng/protocol/pubsub0/sub.h>
-
 #else
 
 #define NNG_OPT_SUB_SUBSCRIBE "sub:subscribe"
@@ -75,6 +72,9 @@ main(int argc, char **argv)
 	argc--;
 	argv++;
 
+	nng_init(NULL);
+	atexit(nng_fini);
+
 	// We calculate a delay factor to roughly delay 1 usec.  We don't
 	// need this to be perfect, just reproducible on the same host.
 	unsigned long cnt = 1000000;
@@ -108,7 +108,7 @@ parse_int(const char *arg, const char *what)
 	char *eptr;
 
 	val = strtol(arg, &eptr, 10);
-	// Must be a postive number less than around a billion.
+	// Must be a positive number less than around a billion.
 	if ((val < 0) || (val > (1 << 30)) || (*eptr != 0) || (eptr == arg)) {
 		die("Invalid %s", what);
 	}
@@ -176,7 +176,7 @@ pub_server(void *arg)
 	end = nng_clock();
 
 	nng_msleep(1000); // drain the queue
-	nng_close(sock);
+	nng_socket_close(sock);
 
 	nng_mtx_lock(pa->mtx);
 	pa->beg = start;
@@ -206,7 +206,7 @@ sub_client(void *arg)
 	if ((rv = nng_socket_set_ms(sock, NNG_OPT_RECONNMINT, 51)) != 0) {
 		die("setopt: %s", nng_strerror(rv));
 	}
-	if ((rv = nng_socket_set(sock, NNG_OPT_SUB_SUBSCRIBE, "", 0)) != 0) {
+	if ((rv = nng_sub0_socket_subscribe(sock, "", 0)) != 0) {
 		die("setopt: %s", nng_strerror(rv));
 	}
 	if ((rv = nng_socket_set_ms(sock, NNG_OPT_RECVTIMEO, 10000)) != 0) {
@@ -323,4 +323,7 @@ do_pubdrop(int argc, char **argv)
 	printf("Drop rate %.2f%%\n", expect ? 100.0 * missing / expect : 0);
 
 	nng_mtx_unlock(pa.mtx);
+	nng_cv_free(pa.cv);
+	nng_mtx_free(pa.mtx);
+	free(thrs);
 }

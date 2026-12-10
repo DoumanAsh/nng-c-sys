@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -8,10 +8,16 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <stdlib.h>
-
-#include "core/nng_impl.h"
-#include "nng/protocol/pair1/pair.h"
+#include "../../../core/aio.h"
+#include "../../../core/defs.h"
+#include "../../../core/list.h"
+#include "../../../core/lmq.h"
+#include "../../../core/message.h"
+#include "../../../core/pipe.h"
+#include "../../../core/platform.h"
+#include "../../../core/pollable.h"
+#include "../../../core/protocol.h"
+#include "../../../core/socket.h"
 
 // Pair protocol.  The PAIRv1 protocol is a simple 1:1 messaging pattern.
 
@@ -20,6 +26,11 @@
 #else
 #define BUMP_STAT(x)
 #endif
+
+#define PAIR1_SELF_NAME "pair1"
+#define PAIR1_PEER_NAME "pair1"
+#define PAIR1_SELF 0x11
+#define PAIR1_PEER 0x11
 
 typedef struct pair1_pipe pair1_pipe;
 typedef struct pair1_sock pair1_sock;
@@ -244,7 +255,7 @@ pair1_pipe_init(void *arg, nni_pipe *pipe, void *pair)
 }
 
 static void
-pair1_cancel(nni_aio *aio, void *arg, int rv)
+pair1_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
 	pair1_sock *s = arg;
 
@@ -262,12 +273,12 @@ pair1_pipe_start(void *arg)
 	pair1_pipe *p = arg;
 	pair1_sock *s = p->pair;
 
-	if (nni_pipe_peer(p->pipe) != NNG_PAIR1_PEER) {
+	if (nni_pipe_peer(p->pipe) != PAIR1_PEER) {
 		BUMP_STAT(&s->stat_reject_mismatch);
 		// Peer protocol mismatch.
 		nng_log_warn("NNG-PEER-MISMATCH",
 		    "Peer protocol mismatch: %d != %d, rejected.",
-		    nni_pipe_peer(p->pipe), NNG_PAIR1_PEER);
+		    nni_pipe_peer(p->pipe), PAIR1_PEER);
 		return (NNG_EPROTO);
 	}
 
@@ -312,7 +323,7 @@ pair1_pipe_recv_cb(void *arg)
 	size_t      len;
 	nni_aio    *a;
 
-	if (nni_aio_result(&p->aio_recv) != 0) {
+	if (nni_aio_result(&p->aio_recv) != NNG_OK) {
 		nni_pipe_close(p->pipe);
 		return;
 	}
@@ -342,7 +353,7 @@ pair1_pipe_recv_cb(void *arg)
 		return;
 	}
 
-	nni_sock_bump_rx(s->sock, len);
+	nni_sock_bump_rx(s->sock, nni_msg_len(msg));
 
 	// Store the hop count in the header.
 	nni_msg_header_append_u32(msg, hdr);
@@ -353,10 +364,9 @@ pair1_pipe_recv_cb(void *arg)
 	// we should deliver it there.
 	if ((a = nni_list_first(&s->raq)) != NULL) {
 		nni_aio_list_remove(a);
-		nni_aio_set_msg(a, msg);
 		nni_pipe_recv(pipe, &p->aio_recv);
 		nni_mtx_unlock(&s->mtx);
-		nni_aio_finish_sync(a, 0, len);
+		nni_aio_finish_msg_sync(a, msg);
 		return;
 	}
 
@@ -428,7 +438,7 @@ pair1_pipe_send_cb(void *arg)
 {
 	pair1_pipe *p = arg;
 
-	if (nni_aio_result(&p->aio_send) != 0) {
+	if (nni_aio_result(&p->aio_send) != NNG_OK) {
 		nni_msg_free(nni_aio_get_msg(&p->aio_send));
 		nni_aio_set_msg(&p->aio_send, NULL);
 		nni_pipe_close(p->pipe);
@@ -463,21 +473,22 @@ pair1_sock_close(void *arg)
 	nni_mtx_unlock(&s->mtx);
 }
 
-static int
+static nng_err
 pair1_sock_set_max_ttl(void *arg, const void *buf, size_t sz, nni_opt_type t)
 {
 	pair1_sock *s = arg;
-	int         rv;
+	nng_err     rv;
 	int         ttl;
 
-	if ((rv = nni_copyin_int(&ttl, buf, sz, 1, NNI_MAX_MAX_TTL, t)) == 0) {
+	if ((rv = nni_copyin_int(&ttl, buf, sz, 1, NNI_MAX_MAX_TTL, t)) ==
+	    NNG_OK) {
 		nni_atomic_set(&s->ttl, ttl);
 	}
 
 	return (rv);
 }
 
-static int
+static nng_err
 pair1_sock_get_max_ttl(void *arg, void *buf, size_t *szp, nni_opt_type t)
 {
 	pair1_sock *s = arg;
@@ -485,11 +496,11 @@ pair1_sock_get_max_ttl(void *arg, void *buf, size_t *szp, nni_opt_type t)
 }
 
 #ifdef NNG_TEST_LIB
-static int
+static nng_err
 pair1_set_test_inject_header(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	pair1_sock *s = arg;
-	int         rv;
+	nng_err     rv;
 	nni_mtx_lock(&s->mtx);
 	rv = nni_copyin_bool(&s->inject_header, buf, sz, t);
 	nni_mtx_unlock(&s->mtx);
@@ -527,15 +538,10 @@ pair1_sock_send(void *arg, nni_aio *aio)
 	pair1_sock *s = arg;
 	nni_msg    *m;
 	size_t      len;
-	int         rv;
 
 	m   = nni_aio_get_msg(aio);
 	len = nni_msg_len(m);
 	nni_sock_bump_tx(s->sock, len);
-
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
 
 #ifdef NNG_TEST_LIB
 	if (s->inject_header) {
@@ -589,8 +595,7 @@ inject:
 		return;
 	}
 
-	if ((rv = nni_aio_schedule(aio, pair1_cancel, s)) != 0) {
-		nni_aio_finish_error(aio, rv);
+	if (!nni_aio_start(aio, pair1_cancel, s)) {
 		nni_mtx_unlock(&s->mtx);
 		return;
 	}
@@ -604,11 +609,6 @@ pair1_sock_recv(void *arg, nni_aio *aio)
 	pair1_sock *s = arg;
 	pair1_pipe *p;
 	nni_msg    *m;
-	int         rv;
-
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
 
 	nni_mtx_lock(&s->mtx);
 	p = s->p;
@@ -616,8 +616,7 @@ pair1_sock_recv(void *arg, nni_aio *aio)
 	// Buffered read.  If there is a message waiting for us, pick
 	// it up.  We might need to post another read request as well.
 	if (nni_lmq_get(&s->rmq, &m) == 0) {
-		nni_aio_set_msg(aio, m);
-		nni_aio_finish(aio, 0, nni_msg_len(m));
+		nni_aio_finish_msg(aio, m);
 		if (s->rd_ready) {
 			s->rd_ready = false;
 			m           = nni_aio_get_msg(&p->aio_recv);
@@ -637,30 +636,29 @@ pair1_sock_recv(void *arg, nni_aio *aio)
 		s->rd_ready = false;
 		m           = nni_aio_get_msg(&p->aio_recv);
 		nni_aio_set_msg(&p->aio_recv, NULL);
-		nni_aio_set_msg(aio, m);
-		nni_aio_finish(aio, 0, nni_msg_len(m));
+		nni_aio_finish_msg(aio, m);
 		nni_pipe_recv(p->pipe, &p->aio_recv);
 		nni_pollable_clear(&s->readable);
 		nni_mtx_unlock(&s->mtx);
 		return;
 	}
 
-	if ((rv = nni_aio_schedule(aio, pair1_cancel, s)) != 0) {
-		nni_aio_finish_error(aio, rv);
-	} else {
-		nni_aio_list_append(&s->raq, aio);
+	if (!nni_aio_start(aio, pair1_cancel, s)) {
+		nni_mtx_unlock(&s->mtx);
+		return;
 	}
+	nni_aio_list_append(&s->raq, aio);
 	nni_mtx_unlock(&s->mtx);
 }
 
-static int
+static nng_err
 pair1_set_send_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	pair1_sock *s = arg;
 	int         val;
-	int         rv;
+	nng_err     rv;
 
-	if ((rv = nni_copyin_int(&val, buf, sz, 0, 8192, t)) != 0) {
+	if ((rv = nni_copyin_int(&val, buf, sz, 0, 8192, t)) != NNG_OK) {
 		return (rv);
 	}
 	nni_mtx_lock(&s->mtx);
@@ -675,7 +673,7 @@ pair1_set_send_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 pair1_get_send_buf_len(void *arg, void *buf, size_t *szp, nni_opt_type t)
 {
 	pair1_sock *s = arg;
@@ -688,14 +686,14 @@ pair1_get_send_buf_len(void *arg, void *buf, size_t *szp, nni_opt_type t)
 	return (nni_copyout_int(val, buf, szp, t));
 }
 
-static int
+static nng_err
 pair1_set_recv_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 {
 	pair1_sock *s = arg;
 	int         val;
-	int         rv;
+	nng_err     rv;
 
-	if ((rv = nni_copyin_int(&val, buf, sz, 0, 8192, t)) != 0) {
+	if ((rv = nni_copyin_int(&val, buf, sz, 0, 8192, t)) != NNG_OK) {
 		return (rv);
 	}
 	nni_mtx_lock(&s->mtx);
@@ -710,7 +708,7 @@ pair1_set_recv_buf_len(void *arg, const void *buf, size_t sz, nni_type t)
 	return (rv);
 }
 
-static int
+static nng_err
 pair1_get_recv_buf_len(void *arg, void *buf, size_t *szp, nni_opt_type t)
 {
 	pair1_sock *s = arg;
@@ -723,30 +721,20 @@ pair1_get_recv_buf_len(void *arg, void *buf, size_t *szp, nni_opt_type t)
 	return (nni_copyout_int(val, buf, szp, t));
 }
 
-static int
-pair1_sock_get_recv_fd(void *arg, void *buf, size_t *szp, nni_opt_type t)
+static nng_err
+pair1_sock_get_recv_fd(void *arg, int *fdp)
 {
 	pair1_sock *s = arg;
-	int         rv;
-	int         fd;
 
-	if ((rv = nni_pollable_getfd(&s->readable, &fd)) != 0) {
-		return (rv);
-	}
-	return (nni_copyout_int(fd, buf, szp, t));
+	return (nni_pollable_getfd(&s->readable, fdp));
 }
 
-static int
-pair1_sock_get_send_fd(void *arg, void *buf, size_t *szp, nni_opt_type t)
+static nng_err
+pair1_sock_get_send_fd(void *arg, int *fdp)
 {
 	pair1_sock *s = arg;
-	int         rv;
-	int         fd;
 
-	if ((rv = nni_pollable_getfd(&s->writable, &fd)) != 0) {
-		return (rv);
-	}
-	return (nni_copyout_int(fd, buf, szp, t));
+	return (nni_pollable_getfd(&s->writable, fdp));
 }
 
 static nni_proto_pipe_ops pair1_pipe_ops = {
@@ -763,14 +751,6 @@ static nni_option pair1_sock_options[] = {
 	    .o_name = NNG_OPT_MAXTTL,
 	    .o_get  = pair1_sock_get_max_ttl,
 	    .o_set  = pair1_sock_set_max_ttl,
-	},
-	{
-	    .o_name = NNG_OPT_RECVFD,
-	    .o_get  = pair1_sock_get_recv_fd,
-	},
-	{
-	    .o_name = NNG_OPT_SENDFD,
-	    .o_get  = pair1_sock_get_send_fd,
 	},
 	{
 	    .o_name = NNG_OPT_SENDBUF,
@@ -797,20 +777,21 @@ static nni_option pair1_sock_options[] = {
 };
 
 static nni_proto_sock_ops pair1_sock_ops = {
-	.sock_size    = sizeof(pair1_sock),
-	.sock_init    = pair1_sock_init,
-	.sock_fini    = pair1_sock_fini,
-	.sock_open    = pair1_sock_open,
-	.sock_close   = pair1_sock_close,
-	.sock_recv    = pair1_sock_recv,
-	.sock_send    = pair1_sock_send,
-	.sock_options = pair1_sock_options,
+	.sock_size         = sizeof(pair1_sock),
+	.sock_init         = pair1_sock_init,
+	.sock_fini         = pair1_sock_fini,
+	.sock_open         = pair1_sock_open,
+	.sock_close        = pair1_sock_close,
+	.sock_recv         = pair1_sock_recv,
+	.sock_send         = pair1_sock_send,
+	.sock_recv_poll_fd = pair1_sock_get_recv_fd,
+	.sock_send_poll_fd = pair1_sock_get_send_fd,
+	.sock_options      = pair1_sock_options,
 };
 
 static nni_proto pair1_proto = {
-	.proto_version  = NNI_PROTOCOL_VERSION,
-	.proto_self     = { NNG_PAIR1_SELF, NNG_PAIR1_SELF_NAME },
-	.proto_peer     = { NNG_PAIR1_PEER, NNG_PAIR1_PEER_NAME },
+	.proto_self     = { PAIR1_SELF, PAIR1_SELF_NAME },
+	.proto_peer     = { PAIR1_PEER, PAIR1_PEER_NAME },
 	.proto_flags    = NNI_PROTO_FLAG_SNDRCV,
 	.proto_sock_ops = &pair1_sock_ops,
 	.proto_pipe_ops = &pair1_pipe_ops,
@@ -823,20 +804,21 @@ nng_pair1_open(nng_socket *sock)
 }
 
 static nni_proto_sock_ops pair1_sock_ops_raw = {
-	.sock_size    = sizeof(pair1_sock),
-	.sock_init    = pair1_sock_init_raw,
-	.sock_fini    = pair1_sock_fini,
-	.sock_open    = pair1_sock_open,
-	.sock_close   = pair1_sock_close,
-	.sock_recv    = pair1_sock_recv,
-	.sock_send    = pair1_sock_send,
-	.sock_options = pair1_sock_options,
+	.sock_size         = sizeof(pair1_sock),
+	.sock_init         = pair1_sock_init_raw,
+	.sock_fini         = pair1_sock_fini,
+	.sock_open         = pair1_sock_open,
+	.sock_close        = pair1_sock_close,
+	.sock_recv         = pair1_sock_recv,
+	.sock_send         = pair1_sock_send,
+	.sock_recv_poll_fd = pair1_sock_get_recv_fd,
+	.sock_send_poll_fd = pair1_sock_get_send_fd,
+	.sock_options      = pair1_sock_options,
 };
 
 static nni_proto pair1_proto_raw = {
-	.proto_version  = NNI_PROTOCOL_VERSION,
-	.proto_self     = { NNG_PAIR1_SELF, NNG_PAIR1_SELF_NAME },
-	.proto_peer     = { NNG_PAIR1_PEER, NNG_PAIR1_PEER_NAME },
+	.proto_self     = { PAIR1_SELF, PAIR1_SELF_NAME },
+	.proto_peer     = { PAIR1_PEER, PAIR1_PEER_NAME },
 	.proto_flags    = NNI_PROTO_FLAG_SNDRCV | NNI_PROTO_FLAG_RAW,
 	.proto_sock_ops = &pair1_sock_ops_raw,
 	.proto_pipe_ops = &pair1_pipe_ops,

@@ -9,15 +9,14 @@
 
 #include "core/nng_impl.h"
 
-
 #ifdef NNG_HAVE_SOCKETPAIR_TODO
-// TODO: Windows lacks socketpair.  We can emulate it with an explcit
+// TODO: Windows lacks socketpair.  We can emulate it with an explicit
 // implementation based on AF_UNIX.
 
 #include <errno.h>
 #include <sys/socket.h>
 
-int
+nng_err
 nni_socket_pair(int fds[2])
 {
 	int rv;
@@ -29,7 +28,7 @@ nni_socket_pair(int fds[2])
 	return (0);
 }
 #else
-int
+nng_err
 nni_socket_pair(int fds[2])
 {
 	NNI_ARG_UNUSED(fds);
@@ -46,7 +45,7 @@ nni_sfd_close_fd(int fd)
 	NNI_ARG_UNUSED(fd);
 }
 
-int
+nng_err
 nni_sfd_conn_alloc(nni_sfd_conn **cp, int fd)
 {
 	NNI_ARG_UNUSED(cp);

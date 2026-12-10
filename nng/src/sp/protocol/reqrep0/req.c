@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -7,13 +7,31 @@
 // file was obtained (LICENSE.txt).  A copy of the license may also be
 // found online at https://opensource.org/licenses/MIT.
 //
-#include <stdio.h>
 
-#include "core/nng_impl.h"
-#include "nng/protocol/reqrep0/req.h"
+#include "../../../core/aio.h"
+#include "../../../core/defs.h"
+#include "../../../core/idhash.h"
+#include "../../../core/list.h"
+#include "../../../core/message.h"
+#include "../../../core/pipe.h"
+#include "../../../core/platform.h"
+#include "../../../core/pollable.h"
+#include "../../../core/protocol.h"
+#include "../../../core/socket.h"
+
+#ifdef NNG_ENABLE_STATS
+#define BUMP_STAT(x) nni_stat_inc(x, 1)
+#else
+#define BUMP_STAT(x)
+#endif
 
 // Request protocol.  The REQ protocol is the "request" side of a
 // request-reply pair.  This is useful for building RPC clients, for example.
+
+#define REQ0_SELF 0x30
+#define REQ0_PEER 0x31
+#define REQ0_SELF_NAME "req"
+#define REQ0_PEER_NAME "rep"
 
 typedef struct req0_pipe req0_pipe;
 typedef struct req0_sock req0_sock;
@@ -48,6 +66,7 @@ struct req0_ctx {
 
 // A req0_sock is our per-socket protocol private structure.
 struct req0_sock {
+	nni_sock      *nsock;
 	nni_duration   retry;
 	bool           closed;
 	bool           retry_active; // true if retry aio running
@@ -65,6 +84,11 @@ struct req0_sock {
 	nni_pollable   writable;
 	nni_duration   retry_tick; // clock interval for retry timer
 	nni_mtx        mtx;
+#ifdef NNG_ENABLE_STATS
+	nni_stat_item stat_tx_retry;
+	nni_stat_item stat_rx_nomatch;
+	nni_stat_item stat_rx_malformed;
+#endif
 };
 
 // A req0_pipe is our per-pipe protocol private structure.
@@ -87,7 +111,7 @@ req0_sock_init(void *arg, nni_sock *sock)
 {
 	req0_sock *s = arg;
 
-	NNI_ARG_UNUSED(sock);
+	s->nsock = sock;
 
 	// Request IDs are 32 bits, with the high order bit set.
 	// We start at a random point, to minimize likelihood of
@@ -116,6 +140,22 @@ req0_sock_init(void *arg, nni_sock *sock)
 
 	nni_atomic_init(&s->ttl);
 	nni_atomic_set(&s->ttl, 8);
+#ifdef NNG_ENABLE_STATS
+	NNI_STAT_LOCK(tx_retry_info, "tx_retry", "request retransmissions",
+	    NNG_STAT_COUNTER, NNG_UNIT_MESSAGES);
+	nni_stat_init_lock(&s->stat_tx_retry, &tx_retry_info, &s->mtx);
+	nni_sock_add_stat(sock, &s->stat_tx_retry);
+	NNI_STAT_LOCK(rx_nomatch_info, "rx_nomatch",
+	    "replies dropped (no matching request)", NNG_STAT_COUNTER,
+	    NNG_UNIT_MESSAGES);
+	nni_stat_init_lock(&s->stat_rx_nomatch, &rx_nomatch_info, &s->mtx);
+	nni_sock_add_stat(sock, &s->stat_rx_nomatch);
+	NNI_STAT_ATOMIC(rx_malformed_info, "rx_malformed",
+	    "malformed messages received", NNG_STAT_COUNTER,
+	    NNG_UNIT_MESSAGES);
+	nni_stat_init(&s->stat_rx_malformed, &rx_malformed_info);
+	nni_sock_add_stat(sock, &s->stat_rx_malformed);
+#endif
 }
 
 static void
@@ -196,10 +236,10 @@ req0_pipe_start(void *arg)
 	req0_pipe *p = arg;
 	req0_sock *s = p->req;
 
-	if (nni_pipe_peer(p->pipe) != NNG_REQ0_PEER) {
+	if (nni_pipe_peer(p->pipe) != REQ0_PEER) {
 		nng_log_warn("NNG-PEER-MISMATCH",
 		    "Peer protocol mismatch: %d != %d, rejected.",
-		    nni_pipe_peer(p->pipe), NNG_REQ0_PEER);
+		    nni_pipe_peer(p->pipe), REQ0_PEER);
 		return (NNG_EPROTO);
 	}
 
@@ -278,7 +318,7 @@ req0_send_cb(void *arg)
 	nni_aio_completions sent_list;
 
 	nni_aio_completions_init(&sent_list);
-	if (nni_aio_result(&p->aio_send) != 0) {
+	if (nni_aio_result(&p->aio_send) != NNG_OK) {
 		// We failed to send... clean up and deal with it.
 		nni_msg_free(nni_aio_get_msg(&p->aio_send));
 		nni_aio_set_msg(&p->aio_send, NULL);
@@ -317,7 +357,7 @@ req0_recv_cb(void *arg)
 	nni_aio   *aio;
 	uint32_t   id;
 
-	if (nni_aio_result(&p->aio_recv) != 0) {
+	if (nni_aio_result(&p->aio_recv) != NNG_OK) {
 		nni_pipe_close(p->pipe);
 		return;
 	}
@@ -332,6 +372,7 @@ req0_recv_cb(void *arg)
 		goto malformed;
 	}
 	id = nni_msg_trim_u32(msg);
+	nni_sock_bump_rx(s->nsock, nni_msg_len(msg));
 
 	// Schedule another receive while we are processing this.
 	nni_mtx_lock(&s->mtx);
@@ -342,6 +383,7 @@ req0_recv_cb(void *arg)
 	// Look for a context to receive it.
 	if (((ctx = nni_id_get(&s->requests, id)) == NULL) ||
 	    (ctx->send_aio != NULL) || (ctx->rep_msg != NULL)) {
+		BUMP_STAT(&s->stat_rx_nomatch);
 		nni_mtx_unlock(&s->mtx);
 		// No waiting context, we have not sent the request out to
 		// the wire yet, or context already has a reply ready.
@@ -355,7 +397,10 @@ req0_recv_cb(void *arg)
 	nni_id_remove(&s->requests, id);
 	ctx->request_id = 0;
 	if (ctx->req_msg != NULL) {
-		nni_msg_free(ctx->req_msg);
+		// Only free msg if we originally cloned it (for retries)
+		if (ctx->retry > 0) {
+			nni_msg_free(ctx->req_msg);
+		}
 		ctx->req_msg = NULL;
 	}
 
@@ -363,8 +408,7 @@ req0_recv_cb(void *arg)
 	if ((aio = ctx->recv_aio) != NULL) {
 		ctx->recv_aio = NULL;
 		nni_mtx_unlock(&s->mtx);
-		nni_aio_set_msg(aio, msg);
-		nni_aio_finish_sync(aio, 0, nni_msg_len(msg));
+		nni_aio_finish_msg_sync(aio, msg);
 	} else {
 		// No AIO, so stash msg.  Receive will pick it up later.
 		ctx->rep_msg = msg;
@@ -376,6 +420,7 @@ req0_recv_cb(void *arg)
 	return;
 
 malformed:
+	BUMP_STAT(&s->stat_rx_malformed);
 	nni_msg_free(msg);
 	nni_pipe_close(p->pipe);
 }
@@ -394,7 +439,7 @@ req0_retry_cb(void *arg)
 	// per clock tick is all we want.
 	now = nni_clock();
 	nni_mtx_lock(&s->mtx);
-	if (s->closed || (nni_aio_result(&s->retry_aio) != 0)) {
+	if (s->closed || (nni_aio_result(&s->retry_aio) != NNG_OK)) {
 		nni_mtx_unlock(&s->mtx);
 		return;
 	}
@@ -458,14 +503,14 @@ req0_ctx_fini(void *arg)
 	nni_mtx_unlock(&s->mtx);
 }
 
-static int
+static nng_err
 req0_ctx_set_resend_time(void *arg, const void *buf, size_t sz, nni_opt_type t)
 {
 	req0_ctx *ctx = arg;
 	return (nni_copyin_ms(&ctx->retry, buf, sz, t));
 }
 
-static int
+static nng_err
 req0_ctx_get_resend_time(void *arg, void *buf, size_t *szp, nni_opt_type t)
 {
 	req0_ctx *ctx = arg;
@@ -514,6 +559,9 @@ req0_run_send_queue(req0_sock *s, nni_aio_completions *sent_list)
 			nni_pollable_clear(&s->writable);
 		}
 
+		if (ctx->send_aio == NULL) {
+			BUMP_STAT(&s->stat_tx_retry);
+		}
 		if ((aio = ctx->send_aio) != NULL) {
 			ctx->send_aio = NULL;
 			nni_aio_bump_count(aio, ctx->req_len);
@@ -529,7 +577,11 @@ req0_run_send_queue(req0_sock *s, nni_aio_completions *sent_list)
 		// At this point, we will never give this message back to
 		// the user, so we don't have to worry about making it
 		// unique.  We can freely clone it.
-		nni_msg_clone(ctx->req_msg);
+		// But only do so if we need to hang onto it (for potential
+		// retries)
+		if (ctx->retry > 0) {
+			nni_msg_clone(ctx->req_msg);
+		}
 		nni_aio_set_msg(&p->aio_send, ctx->req_msg);
 		nni_pipe_send(p->pipe, &p->aio_send);
 	}
@@ -549,7 +601,10 @@ req0_ctx_reset(req0_ctx *ctx)
 		ctx->request_id = 0;
 	}
 	if (ctx->req_msg != NULL) {
-		nni_msg_free(ctx->req_msg);
+		// Only free msg if we originally cloned it (for retries)
+		if (ctx->retry > 0) {
+			nni_msg_free(ctx->req_msg);
+		}
 		ctx->req_msg = NULL;
 	}
 	if (ctx->rep_msg != NULL) {
@@ -560,7 +615,7 @@ req0_ctx_reset(req0_ctx *ctx)
 }
 
 static void
-req0_ctx_cancel_recv(nni_aio *aio, void *arg, int rv)
+req0_ctx_cancel_recv(nni_aio *aio, void *arg, nng_err rv)
 {
 	req0_ctx  *ctx = arg;
 	req0_sock *s   = ctx->sock;
@@ -608,9 +663,6 @@ req0_ctx_recv(void *arg, nni_aio *aio)
 	req0_sock *s   = ctx->sock;
 	nni_msg   *msg;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
 	nni_mtx_lock(&s->mtx);
 	if ((ctx->recv_aio != NULL) ||
 	    ((ctx->req_msg == NULL) && (ctx->rep_msg == NULL))) {
@@ -630,11 +682,8 @@ req0_ctx_recv(void *arg, nni_aio *aio)
 	}
 
 	if ((msg = ctx->rep_msg) == NULL) {
-		int rv;
-		rv = nni_aio_schedule(aio, req0_ctx_cancel_recv, ctx);
-		if (rv != 0) {
+		if (!nni_aio_start(aio, req0_ctx_cancel_recv, ctx)) {
 			nni_mtx_unlock(&s->mtx);
-			nni_aio_finish_error(aio, rv);
 			return;
 		}
 		ctx->recv_aio = aio;
@@ -645,16 +694,15 @@ req0_ctx_recv(void *arg, nni_aio *aio)
 	ctx->rep_msg = NULL;
 
 	// We have got a message to pass up, yay!
-	nni_aio_set_msg(aio, msg);
 	if (ctx == &s->master) {
 		nni_pollable_clear(&s->readable);
 	}
 	nni_mtx_unlock(&s->mtx);
-	nni_aio_finish(aio, 0, nni_msg_len(msg));
+	nni_aio_finish_msg(aio, msg);
 }
 
 static void
-req0_ctx_cancel_send(nni_aio *aio, void *arg, int rv)
+req0_ctx_cancel_send(nni_aio *aio, void *arg, nng_err rv)
 {
 	req0_ctx  *ctx = arg;
 	req0_sock *s   = ctx->sock;
@@ -692,15 +740,14 @@ req0_ctx_send(void *arg, nni_aio *aio)
 	nng_msg   *msg = nni_aio_get_msg(aio);
 	int        rv;
 
-	if (nni_aio_begin(aio) != 0) {
-		return;
-	}
 	nni_mtx_lock(&s->mtx);
 	if (s->closed) {
 		nni_mtx_unlock(&s->mtx);
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 		return;
 	}
+	nni_sock_bump_tx(s->nsock, nni_msg_len(msg));
+
 	// Sending a new request cancels the old one, including any
 	// outstanding reply.
 	if (ctx->recv_aio != NULL) {
@@ -728,13 +775,13 @@ req0_ctx_send(void *arg, nni_aio *aio)
 	nni_msg_header_clear(msg);
 	nni_msg_header_append_u32(msg, ctx->request_id);
 
-	// If no pipes are ready, and the request was a poll (no background
-	// schedule), then fail it.  Should be NNG_ETIMEDOUT.
-	rv = nni_aio_schedule(aio, req0_ctx_cancel_send, ctx);
-	if ((rv != 0) && (nni_list_empty(&s->ready_pipes))) {
+	// only do asynch if we're going to defer -- this is somewhat subtle
+	// because we can have been submitted for a non-blocking operation and
+	// in that case we would not like to timeout the operation instantly.
+	if (nni_list_empty(&s->ready_pipes) &&
+	    !nni_aio_start(aio, req0_ctx_cancel_send, ctx)) {
 		nni_id_remove(&s->requests, ctx->request_id);
 		nni_mtx_unlock(&s->mtx);
-		nni_aio_finish_error(aio, rv);
 		return;
 	}
 	ctx->req_len  = nni_msg_len(msg);
@@ -772,52 +819,53 @@ req0_sock_recv(void *arg, nni_aio *aio)
 	req0_ctx_recv(&s->master, aio);
 }
 
-static int
+static nng_err
 req0_sock_set_max_ttl(void *arg, const void *buf, size_t sz, nni_opt_type t)
 {
 	req0_sock *s = arg;
 	int        ttl;
-	int        rv;
-	if ((rv = nni_copyin_int(&ttl, buf, sz, 1, NNI_MAX_MAX_TTL, t)) == 0) {
+	nng_err    rv;
+	if ((rv = nni_copyin_int(&ttl, buf, sz, 1, NNI_MAX_MAX_TTL, t)) ==
+	    NNG_OK) {
 		nni_atomic_set(&s->ttl, ttl);
 	}
 	return (rv);
 }
 
-static int
+static nng_err
 req0_sock_get_max_ttl(void *arg, void *buf, size_t *szp, nni_opt_type t)
 {
 	req0_sock *s = arg;
 	return (nni_copyout_int(nni_atomic_get(&s->ttl), buf, szp, t));
 }
 
-static int
+static nng_err
 req0_sock_set_resend_time(
     void *arg, const void *buf, size_t sz, nni_opt_type t)
 {
 	req0_sock *s = arg;
-	int        rv;
+	nng_err    rv;
 	rv       = req0_ctx_set_resend_time(&s->master, buf, sz, t);
 	s->retry = s->master.retry;
 	return (rv);
 }
 
-static int
+static nng_err
 req0_sock_get_resend_time(void *arg, void *buf, size_t *szp, nni_opt_type t)
 {
 	req0_sock *s = arg;
 	return (req0_ctx_get_resend_time(&s->master, buf, szp, t));
 }
 
-static int
+static nng_err
 req0_sock_set_resend_tick(
     void *arg, const void *buf, size_t sz, nni_opt_type t)
 {
 	req0_sock   *s = arg;
 	nng_duration tick;
-	int          rv;
+	nng_err      rv;
 
-	if ((rv = nni_copyin_ms(&tick, buf, sz, t)) == 0) {
+	if ((rv = nni_copyin_ms(&tick, buf, sz, t)) == NNG_OK) {
 		nni_mtx_lock(&s->mtx);
 		s->retry_tick = tick;
 		nni_mtx_unlock(&s->mtx);
@@ -825,7 +873,7 @@ req0_sock_set_resend_tick(
 	return (rv);
 }
 
-static int
+static nng_err
 req0_sock_get_resend_tick(void *arg, void *buf, size_t *szp, nni_opt_type t)
 {
 	req0_sock   *s = arg;
@@ -837,31 +885,20 @@ req0_sock_get_resend_tick(void *arg, void *buf, size_t *szp, nni_opt_type t)
 	return (nni_copyout_ms(tick, buf, szp, t));
 }
 
-static int
-req0_sock_get_send_fd(void *arg, void *buf, size_t *szp, nni_opt_type t)
+static nng_err
+req0_sock_get_send_fd(void *arg, int *fdp)
 {
 	req0_sock *s = arg;
-	int        rv;
-	int        fd;
 
-	if ((rv = nni_pollable_getfd(&s->writable, &fd)) != 0) {
-		return (rv);
-	}
-	return (nni_copyout_int(fd, buf, szp, t));
+	return (nni_pollable_getfd(&s->writable, fdp));
 }
 
-static int
-req0_sock_get_recv_fd(void *arg, void *buf, size_t *szp, nni_opt_type t)
+static nng_err
+req0_sock_get_recv_fd(void *arg, int *fdp)
 {
 	req0_sock *s = arg;
-	int        rv;
-	int        fd;
 
-	if ((rv = nni_pollable_getfd(&s->readable, &fd)) != 0) {
-		return (rv);
-	}
-
-	return (nni_copyout_int(fd, buf, szp, t));
+	return (nni_pollable_getfd(&s->readable, fdp));
 }
 
 static nni_proto_pipe_ops req0_pipe_ops = {
@@ -905,14 +942,6 @@ static nni_option req0_sock_options[] = {
 	    .o_set  = req0_sock_set_resend_time,
 	},
 	{
-	    .o_name = NNG_OPT_RECVFD,
-	    .o_get  = req0_sock_get_recv_fd,
-	},
-	{
-	    .o_name = NNG_OPT_SENDFD,
-	    .o_get  = req0_sock_get_send_fd,
-	},
-	{
 	    .o_name = NNG_OPT_REQ_RESENDTICK,
 	    .o_get  = req0_sock_get_resend_tick,
 	    .o_set  = req0_sock_set_resend_tick,
@@ -925,20 +954,21 @@ static nni_option req0_sock_options[] = {
 };
 
 static nni_proto_sock_ops req0_sock_ops = {
-	.sock_size    = sizeof(req0_sock),
-	.sock_init    = req0_sock_init,
-	.sock_fini    = req0_sock_fini,
-	.sock_open    = req0_sock_open,
-	.sock_close   = req0_sock_close,
-	.sock_options = req0_sock_options,
-	.sock_send    = req0_sock_send,
-	.sock_recv    = req0_sock_recv,
+	.sock_size         = sizeof(req0_sock),
+	.sock_init         = req0_sock_init,
+	.sock_fini         = req0_sock_fini,
+	.sock_open         = req0_sock_open,
+	.sock_close        = req0_sock_close,
+	.sock_send         = req0_sock_send,
+	.sock_recv         = req0_sock_recv,
+	.sock_recv_poll_fd = req0_sock_get_recv_fd,
+	.sock_send_poll_fd = req0_sock_get_send_fd,
+	.sock_options      = req0_sock_options,
 };
 
 static nni_proto req0_proto = {
-	.proto_version  = NNI_PROTOCOL_VERSION,
-	.proto_self     = { NNG_REQ0_SELF, NNG_REQ0_SELF_NAME },
-	.proto_peer     = { NNG_REQ0_PEER, NNG_REQ0_PEER_NAME },
+	.proto_self     = { REQ0_SELF, REQ0_SELF_NAME },
+	.proto_peer     = { REQ0_PEER, REQ0_PEER_NAME },
 	.proto_flags    = NNI_PROTO_FLAG_SNDRCV,
 	.proto_sock_ops = &req0_sock_ops,
 	.proto_pipe_ops = &req0_pipe_ops,

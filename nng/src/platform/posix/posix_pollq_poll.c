@@ -1,5 +1,5 @@
 //
-// Copyright 2020 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -8,6 +8,7 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
+#include "core/defs.h"
 #include "core/nng_impl.h"
 #include "platform/posix/posix_pollq.h"
 
@@ -16,6 +17,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -31,48 +33,29 @@
 // nni_posix_pollq is a work structure used by the poller thread, that keeps
 // track of all the underlying pipe handles and so forth being used by poll().
 
-// Locking strategy:  We use the pollq lock to guard the lists on the pollq,
-// the nfds (which counts the number of items in the pollq), the pollq
-// shutdown flags (pq->closing and pq->closed) and the cv on each pfd.  We
-// use a lock on the pfd only to protect the the events field (which we treat
-// as an atomic bitfield), and the cb and arg pointers.  Note that the pfd
-// lock is therefore a leaf lock, which is sometimes acquired while holding
-// the pq lock.  Every reasonable effort is made to minimize holding locks.
-// (Btw, pfd->fd is not guarded, because it is set at pfd creation and
-// persists until the pfd is destroyed.)
+typedef struct nni_posix_pollq {
+	nni_mtx         mtx;
+	nni_cv          cv;
+	int             wakewfd; // write side of waker pipe
+	int             wakerfd; // read side of waker pipe
+	nni_thr         thr;     // worker thread
+	nni_list        pollq;   // armed nodes - only updated by thread
+	nni_list        reapq;   // list of nodes to reap, protected by mtx
+	nni_list        addq;    // list of nodes to add, protected by mtx
+	struct pollfd  *fds;
+	nni_posix_pfd **pfds;
+	unsigned        nalloc;
+	bool            closed;
+	bool            init;
+} nni_posix_pollq;
 
-typedef struct nni_posix_pollq nni_posix_pollq;
+static nni_posix_pollq *nni_poll_pqs;
+static int              nni_poll_npq;
 
-struct nni_posix_pollq {
-	nni_mtx  mtx;
-	int      nfds;
-	int      wakewfd; // write side of waker pipe
-	int      wakerfd; // read side of waker pipe
-	bool     closing; // request for worker to exit
-	bool     closed;
-	nni_thr  thr;   // worker thread
-	nni_list pollq; // armed nodes
-	nni_list reapq;
-};
-
-struct nni_posix_pfd {
-	nni_posix_pollq *pq;
-	int              fd;
-	nni_list_node    node;
-	nni_cv           cv;
-	nni_mtx          mtx;
-	unsigned         events;
-	nni_posix_pfd_cb cb;
-	void *           arg;
-};
-
-static nni_posix_pollq nni_posix_global_pollq;
-
-int
-nni_posix_pfd_init(nni_posix_pfd **pfdp, int fd)
+void
+nni_posix_pfd_init(nni_posix_pfd *pfd, int fd, nni_posix_pfd_cb cb, void *arg)
 {
-	nni_posix_pfd *  pfd;
-	nni_posix_pollq *pq = &nni_posix_global_pollq;
+	nni_posix_pollq *pq = &nni_poll_pqs[fd % nni_poll_npq];
 
 	// Set this is as soon as possible (narrow the close-exec race as
 	// much as we can; better options are system calls that suppress
@@ -87,39 +70,18 @@ nni_posix_pfd_init(nni_posix_pfd **pfdp, int fd)
 	(void) setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
 
-	if ((pfd = NNI_ALLOC_STRUCT(pfd)) == NULL) {
-		return (NNG_ENOMEM);
-	}
 	NNI_LIST_NODE_INIT(&pfd->node);
-	nni_mtx_init(&pfd->mtx);
-	nni_cv_init(&pfd->cv, &pq->mtx);
+	NNI_LIST_NODE_INIT(&pfd->reap);
 	pfd->fd     = fd;
-	pfd->events = 0;
-	pfd->cb     = NULL;
-	pfd->arg    = NULL;
+	pfd->cb     = cb;
+	pfd->arg    = arg;
 	pfd->pq     = pq;
+	pfd->reaped = false;
+	nni_atomic_init(&pfd->events);
 	nni_mtx_lock(&pq->mtx);
-	if (pq->closing) {
-		nni_mtx_unlock(&pq->mtx);
-		nni_cv_fini(&pfd->cv);
-		nni_mtx_fini(&pfd->mtx);
-		NNI_FREE_STRUCT(pfd);
-		return (NNG_ECLOSED);
-	}
-	nni_list_append(&pq->pollq, pfd);
-	pq->nfds++;
+	nni_list_append(&pq->addq, pfd);
 	nni_mtx_unlock(&pq->mtx);
-	*pfdp = pfd;
-	return (0);
-}
-
-void
-nni_posix_pfd_set_cb(nni_posix_pfd *pfd, nni_posix_pfd_cb cb, void *arg)
-{
-	nni_mtx_lock(&pfd->mtx);
-	pfd->cb  = cb;
-	pfd->arg = arg;
-	nni_mtx_unlock(&pfd->mtx);
+	nni_plat_pipe_raise(pq->wakewfd);
 }
 
 int
@@ -135,32 +97,48 @@ nni_posix_pfd_close(nni_posix_pfd *pfd)
 }
 
 void
-nni_posix_pfd_fini(nni_posix_pfd *pfd)
+nni_posix_pfd_stop(nni_posix_pfd *pfd)
 {
 	nni_posix_pollq *pq = pfd->pq;
+
+	if (pq == NULL) {
+		return;
+	}
 
 	nni_posix_pfd_close(pfd);
 
 	nni_mtx_lock(&pq->mtx);
-	if (nni_list_active(&pq->pollq, pfd)) {
-		nni_list_remove(&pq->pollq, pfd);
-		pq->nfds--;
-	}
-
-	if ((!nni_thr_is_self(&pq->thr)) && (!pq->closed)) {
-		nni_list_append(&pq->reapq, pfd);
-		nni_plat_pipe_raise(pq->wakewfd);
-		while (nni_list_active(&pq->reapq, pfd)) {
-			nni_cv_wait(&pfd->cv);
+	if (!pfd->reaped) {
+		if ((!nni_thr_is_self(&pq->thr)) && (!pq->closed)) {
+			// it might have been on the addq
+			nni_list_node_remove(&pfd->reap);
+			nni_list_append(&pq->reapq, pfd);
+			nni_plat_pipe_raise(pq->wakewfd);
+			while (!pfd->reaped) {
+				nni_cv_wait(&pq->cv);
+			}
+		} else {
+			nni_list_node_remove(&pfd->node);
+			nni_list_node_remove(&pfd->reap);
+			pfd->reaped = true;
 		}
 	}
 	nni_mtx_unlock(&pq->mtx);
+}
+
+void
+nni_posix_pfd_fini(nni_posix_pfd *pfd)
+{
+	nni_posix_pollq *pq = pfd->pq;
+
+	if (pq == NULL) {
+		return;
+	}
+	nni_posix_pfd_stop(pfd);
 
 	// We're exclusive now.
 	(void) close(pfd->fd);
-	nni_cv_fini(&pfd->cv);
-	nni_mtx_fini(&pfd->mtx);
-	NNI_FREE_STRUCT(pfd);
+	pfd->fd = -1;
 }
 
 int
@@ -168,9 +146,7 @@ nni_posix_pfd_arm(nni_posix_pfd *pfd, unsigned events)
 {
 	nni_posix_pollq *pq = pfd->pq;
 
-	nni_mtx_lock(&pfd->mtx);
-	pfd->events |= events;
-	nni_mtx_unlock(&pfd->mtx);
+	(void) nni_atomic_or(&pfd->events, (int) events);
 
 	// If we're running on the callback, then don't bother to kick
 	// the pollq again.  This is necessary because we cannot modify
@@ -182,83 +158,37 @@ nni_posix_pfd_arm(nni_posix_pfd *pfd, unsigned events)
 }
 
 static void
-nni_posix_poll_thr(void *arg)
+nni_poll_thr(void *arg)
 {
-	nni_posix_pollq *pq     = arg;
-	int              nalloc = 0;
-	struct pollfd *  fds    = NULL;
-	nni_posix_pfd ** pfds   = NULL;
+	nni_posix_pollq *pq   = arg;
+	struct pollfd   *fds  = pq->fds;
+	nni_posix_pfd  **pfds = pq->pfds;
+	nni_posix_pfd   *pfd;
+	int              nfds;
+	int              events;
 
 	for (;;) {
-		int            nfds;
-		unsigned       events;
-		nni_posix_pfd *pfd;
-
-		nni_mtx_lock(&pq->mtx);
-		while (nalloc < (pq->nfds + 1)) {
-			int n = pq->nfds + 128;
-
-			// Drop the lock while we sleep or allocate.  This
-			// allows additional items to be added or removed (!)
-			// while we wait.
-			nni_mtx_unlock(&pq->mtx);
-
-			// Toss the old ones first; avoids *doubling* memory
-			// consumption during alloc.
-			NNI_FREE_STRUCTS(fds, nalloc);
-			NNI_FREE_STRUCTS(pfds, nalloc);
-			nalloc = 0;
-
-			if ((pfds = NNI_ALLOC_STRUCTS(pfds, n)) == NULL) {
-				nni_msleep(10); // sleep for a bit, try later
-			} else if ((fds = NNI_ALLOC_STRUCTS(fds, n)) == NULL) {
-				NNI_FREE_STRUCTS(pfds, n);
-				nni_msleep(10);
-			} else {
-				nalloc = n;
-			}
-			nni_mtx_lock(&pq->mtx);
-		}
 
 		// The waker pipe is set up so that we will be woken
 		// when it is written (this allows us to be signaled).
-		fds[0].fd      = pq->wakerfd;
-		fds[0].events  = POLLIN;
-		fds[0].revents = 0;
-		pfds[0]        = NULL;
-		nfds           = 1;
-
-		// Also lets reap anything that was in the reaplist!
-		while ((pfd = nni_list_first(&pq->reapq)) != NULL) {
-			nni_list_remove(&pq->reapq, pfd);
-			nni_cv_wake(&pfd->cv);
-		}
-
-		// If we're closing down, bail now.  This is done *after* we
-		// have ensured that the reapq is empty.  Anything still in
-		// the pollq is not going to receive further callbacks.
-		if (pq->closing) {
-			pq->closed = true;
-			nni_mtx_unlock(&pq->mtx);
-			break;
-		}
+		fds[0].fd         = pq->wakerfd;
+		fds[0].events     = POLLIN;
+		fds[0].revents    = 0;
+		pfds[pq->wakerfd] = NULL;
+		nfds              = 1;
 
 		// Set up the poll list.
 		NNI_LIST_FOREACH (&pq->pollq, pfd) {
 
-			nni_mtx_lock(&pfd->mtx);
-			events = pfd->events;
-			nni_mtx_unlock(&pfd->mtx);
+			events = nni_atomic_get(&pfd->events);
 
 			if (events != 0) {
 				fds[nfds].fd      = pfd->fd;
-				fds[nfds].events  = events;
+				fds[nfds].events  = (unsigned) events;
 				fds[nfds].revents = 0;
-				pfds[nfds]        = pfd;
 				nfds++;
 			}
 		}
-		nni_mtx_unlock(&pq->mtx);
 
 		// We could get the result from poll, and avoid iterating
 		// over the entire set of pollfds, but since on average we
@@ -269,80 +199,187 @@ nni_posix_poll_thr(void *arg)
 		(void) poll(fds, nfds, -1);
 
 		// If the waker pipe was signaled, read from it.
-		if (fds[0].revents & POLLIN) {
-			NNI_ASSERT(fds[0].fd == pq->wakerfd);
-			nni_plat_pipe_clear(pq->wakerfd);
-		}
 
-		for (int i = 1; i < nfds; i++) {
-			if ((events = fds[i].revents) != 0) {
-				nni_posix_pfd_cb cb;
-				void *           arg;
-
-				pfd = pfds[i];
-
-				nni_mtx_lock(&pfd->mtx);
-				cb  = pfd->cb;
-				arg = pfd->arg;
-				pfd->events &= ~events;
-				nni_mtx_unlock(&pfd->mtx);
-
-				if (cb) {
-					cb(pfd, events, arg);
+		bool update = false;
+		bool stop   = false;
+		for (int i = 0; i < nfds; i++) {
+			int fd = fds[i].fd;
+			events = (int) fds[i].revents;
+			pfd    = pfds[fd];
+			if (events == 0) {
+				continue;
+			}
+			if (pfd == NULL || fd == pq->wakerfd) {
+				update = true;
+				if (fd == pq->wakerfd &&
+				    ((events & POLLHUP) != 0)) {
+					stop = true;
 				}
+			} else {
+				if ((events & (POLLIN | POLLOUT)) != 0) {
+					// don't emit pollhup yet, we want
+					// to finish reading.
+					events &= ~POLLHUP;
+				}
+				(void) nni_atomic_and(&pfd->events, ~events);
+
+				pfd->cb(pfd->arg, events);
 			}
 		}
-	}
 
-	NNI_FREE_STRUCTS(fds, nalloc);
-	NNI_FREE_STRUCTS(pfds, nalloc);
+		if (stop) {
+			break;
+		}
+		if (update) {
+			// process adds first
+			nni_mtx_lock(&pq->mtx);
+			nni_plat_pipe_clear(pq->wakerfd);
+			while ((pfd = nni_list_first(&pq->addq)) != NULL) {
+				nni_list_remove(&pq->addq, pfd);
+				nni_list_append(&pq->pollq, pfd);
+				pfds[pfd->fd] = pfd;
+			}
+			// then reaps
+			while ((pfd = nni_list_first(&pq->reapq)) != NULL) {
+				nni_list_node_remove(&pfd->node);
+				nni_list_node_remove(&pfd->reap);
+				pfd->reaped   = true;
+				pfds[pfd->fd] = NULL;
+			}
+			nni_cv_wake(&pq->cv);
+			nni_mtx_unlock(&pq->mtx);
+		}
+	}
+	nni_mtx_lock(&pq->mtx);
+	nni_plat_pipe_clear(pq->wakerfd);
+	while (((pfd = nni_list_first(&pq->reapq)) != NULL) ||
+	    ((pfd = nni_list_first(&pq->addq)) != NULL) ||
+	    ((pfd = nni_list_first(&pq->pollq)) != NULL)) {
+		nni_list_node_remove(&pfd->node);
+		nni_list_node_remove(&pfd->reap);
+		pfd->reaped   = true;
+		pfds[pfd->fd] = NULL;
+	}
+	nni_cv_wake(&pq->cv);
+	nni_mtx_unlock(&pq->mtx);
 }
 
 static void
-nni_posix_pollq_destroy(nni_posix_pollq *pq)
+nni_poll_pq_destroy(nni_posix_pollq *pq)
 {
-	nni_mtx_lock(&pq->mtx);
-	pq->closing = true;
-	nni_mtx_unlock(&pq->mtx);
+	if (pq->init) {
+		nni_plat_pipe_raise(pq->wakewfd);
 
-	nni_plat_pipe_raise(pq->wakewfd);
-
-	nni_thr_fini(&pq->thr);
-	nni_plat_pipe_close(pq->wakewfd, pq->wakerfd);
-	nni_mtx_fini(&pq->mtx);
+		(void) close(pq->wakewfd);
+		nni_thr_fini(&pq->thr);
+		(void) close(pq->wakerfd);
+		nni_cv_fini(&pq->cv);
+		nni_mtx_fini(&pq->mtx);
+		if (pq->fds != NULL) {
+			NNI_FREE_STRUCTS(pq->fds, pq->nalloc);
+			pq->fds = NULL;
+		}
+		if (pq->pfds != NULL) {
+			NNI_FREE_STRUCTS(pq->pfds, pq->nalloc);
+			pq->pfds = NULL;
+		}
+	}
 }
 
 static int
-nni_posix_pollq_create(nni_posix_pollq *pq)
+nni_poll_pq_create(nni_posix_pollq *pq)
 {
 	int rv;
 
 	NNI_LIST_INIT(&pq->pollq, nni_posix_pfd, node);
-	NNI_LIST_INIT(&pq->reapq, nni_posix_pfd, node);
-	pq->closing = false;
-	pq->closed  = false;
+	NNI_LIST_INIT(&pq->reapq, nni_posix_pfd, reap);
+	NNI_LIST_INIT(&pq->addq, nni_posix_pfd, reap);
+	nni_mtx_init(&pq->mtx);
+	nni_cv_init(&pq->cv, &pq->mtx);
+	pq->init   = true;
+	pq->closed = false;
+#if NNG_MAX_OPEN
+	pq->nalloc = NNG_MAX_OPEN;
+#else
+	struct rlimit limits;
+	pq->nalloc = 0;
+	if (getrlimit(RLIMIT_NOFILE, &limits) == 0) {
+		if (limits.rlim_cur != RLIM_INFINITY &&
+		    limits.rlim_cur < 1U << 20) {
+			pq->nalloc = (unsigned) limits.rlim_cur;
+		} else if (limits.rlim_max != RLIM_INFINITY &&
+		    limits.rlim_max < 1U << 20) {
+			pq->nalloc = (unsigned) limits.rlim_max;
+		}
+	}
+#endif
+	if (pq->nalloc == 0) {
+		// 5K files default.  If you need more, either set
+		// rlimit properly, or
+		pq->nalloc = 5000;
+	}
+	if (pq->nalloc < 128) { // 20 is minimum allowed per POSIX, but we need
+	                        // more for testing
+		pq->nalloc = 20;
+	}
+	if (((pq->pfds = NNI_ALLOC_STRUCTS(pq->pfds, pq->nalloc)) == NULL) ||
+	    ((pq->fds = NNI_ALLOC_STRUCTS(pq->fds, pq->nalloc)) == NULL)) {
+		return (NNG_ENOMEM);
+	}
 
 	if ((rv = nni_plat_pipe_open(&pq->wakewfd, &pq->wakerfd)) != 0) {
 		return (rv);
 	}
-	if ((rv = nni_thr_init(&pq->thr, nni_posix_poll_thr, pq)) != 0) {
+	if ((rv = nni_thr_init(&pq->thr, nni_poll_thr, pq)) != 0) {
 		nni_plat_pipe_close(pq->wakewfd, pq->wakerfd);
 		return (rv);
 	}
 	nni_thr_set_name(&pq->thr, "nng:poll:poll");
-	nni_mtx_init(&pq->mtx);
 	nni_thr_run(&pq->thr);
 	return (0);
 }
 
 int
-nni_posix_pollq_sysinit(void)
+nni_posix_pollq_sysinit(nng_init_params *params)
 {
-	return (nni_posix_pollq_create(&nni_posix_global_pollq));
+	int16_t num_thr;
+	int16_t max_thr;
+
+	max_thr = params->max_poller_threads;
+	num_thr = params->num_poller_threads;
+
+	if ((max_thr > 0) && (num_thr > max_thr)) {
+		num_thr = max_thr;
+	}
+	if (num_thr < 1) {
+		num_thr = 1;
+	}
+	params->num_poller_threads = num_thr;
+	if ((nni_poll_pqs = NNI_ALLOC_STRUCTS(nni_poll_pqs, num_thr)) ==
+	    NULL) {
+		return (NNG_ENOMEM);
+	}
+
+	nni_poll_npq = num_thr;
+	for (int i = 0; i < num_thr; i++) {
+		int rv;
+		if ((rv = nni_poll_pq_create(&nni_poll_pqs[i])) != 0) {
+			nni_posix_pollq_sysfini();
+			return (rv);
+		}
+	}
+	return (0);
 }
 
 void
 nni_posix_pollq_sysfini(void)
 {
-	nni_posix_pollq_destroy(&nni_posix_global_pollq);
+	if (nni_poll_npq > 0) {
+		for (int i = 0; i < nni_poll_npq; i++) {
+			nni_poll_pq_destroy(&nni_poll_pqs[i]);
+		}
+		NNI_FREE_STRUCTS(nni_poll_pqs, nni_poll_npq);
+		nni_poll_pqs = NULL;
+		nni_poll_npq = 0;
+	}
 }

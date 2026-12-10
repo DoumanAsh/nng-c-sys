@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2025 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 // Copyright 2020 Lager Data, Inc. <support@lagerdata.com>
 //
@@ -17,44 +17,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <nng/args.h>
 #include <nng/nng.h>
-#include <nng/protocol/bus0/bus.h>
-#include <nng/protocol/pair0/pair.h>
-#include <nng/protocol/pair1/pair.h>
-#include <nng/protocol/pipeline0/pull.h>
-#include <nng/protocol/pipeline0/push.h>
-#include <nng/protocol/pubsub0/pub.h>
-#include <nng/protocol/pubsub0/sub.h>
-#include <nng/protocol/reqrep0/rep.h>
-#include <nng/protocol/reqrep0/req.h>
-#include <nng/protocol/survey0/respond.h>
-#include <nng/protocol/survey0/survey.h>
-#include <nng/supplemental/tls/tls.h>
-#include <nng/supplemental/util/options.h>
-#include <nng/transport/zerotier/zerotier.h>
 
 // Globals.  We need this to avoid passing around everything.
-int          format    = 0;
-int          proto     = 0;
-int          verbose   = 0;
-int          delay     = 0;
-nng_duration interval  = NNG_DURATION_INFINITE;
-nng_duration sendtimeo = NNG_DURATION_INFINITE;
-nng_duration recvtimeo = NNG_DURATION_INFINITE;
-void        *data      = NULL;
-size_t       datalen   = 0;
-int          compat    = 0;
-int          async     = 0;
-int          insecure  = 0;
-void        *cacert    = NULL;
-size_t       cacertlen = 0;
-void        *keyfile   = NULL;
-size_t       keylen    = 0;
-void        *certfile  = NULL;
-size_t       certlen   = 0;
-const char  *zthome    = NULL;
-int          count     = 0;
-int          recvmaxsz = -1;
+int          format      = 0;
+int          proto       = 0;
+int          verbose     = 0;
+int          delay       = 0;
+nng_duration interval    = NNG_DURATION_INFINITE;
+nng_duration sendtimeo   = NNG_DURATION_INFINITE;
+nng_duration recvtimeo   = NNG_DURATION_INFINITE;
+void        *data        = NULL;
+size_t       datalen     = 0;
+int          compat      = 0;
+int          async       = 0;
+int          insecure    = 0;
+void        *cacert      = NULL;
+size_t       cacertlen   = 0;
+void        *keyfile     = NULL;
+size_t       keylen      = 0;
+void        *certfile    = NULL;
+size_t       certlen     = 0;
+char        *passphrase  = NULL;
+uint8_t     *psk         = NULL;
+size_t       psklen      = 0;
+char        *pskidentity = NULL;
+int          count       = 0;
+int          recvmaxsz   = -1;
 
 // Options, must start at 1 because zero is sentinel.
 enum options {
@@ -101,115 +91,119 @@ enum options {
 	OPT_CACERT,
 	OPT_KEYFILE,
 	OPT_CERTFILE,
+	OPT_PASS,
+	OPT_PSK,
+	OPT_PSK_IDENTITY,
 	OPT_VERSION,
 	OPT_RECVMAXSZ,
-	OPT_ZTHOME,
 };
 
-static nng_optspec opts[] = {
-	{ .o_name = "help", .o_short = 'h', .o_val = OPT_HELP },
-	{ .o_name = "verbose", .o_short = 'v', .o_val = OPT_VERBOSE },
-	{ .o_name = "silent", .o_short = 'q', .o_val = OPT_SILENT },
-	{ .o_name = "req0", .o_val = OPT_REQ0 },
-	{ .o_name = "rep0", .o_val = OPT_REP0 },
-	{ .o_name = "push0", .o_val = OPT_PUSH0 },
-	{ .o_name = "pull0", .o_val = OPT_PULL0 },
-	{ .o_name = "pub0", .o_val = OPT_PUB0 },
-	{ .o_name = "sub", .o_val = OPT_SUB0 }, // explicit for alias
-	{ .o_name = "sub0", .o_val = OPT_SUB0 },
-	{ .o_name = "surveyor0", .o_val = OPT_SURVEY0 },
-	{ .o_name = "respondent0", .o_val = OPT_RESPOND0 },
-	{ .o_name = "pair", .o_val = OPT_PAIR },
-	{ .o_name = "pair0", .o_val = OPT_PAIR0 },
-	{ .o_name = "pair1", .o_val = OPT_PAIR1 },
-	{ .o_name = "bus0", .o_val = OPT_BUS0 },
-	{ .o_name = "dial", .o_val = OPT_DIAL, .o_arg = true },
-	{ .o_name = "listen", .o_val = OPT_LISTEN, .o_arg = true },
-	{ .o_name = "data", .o_short = 'D', .o_val = OPT_DATA, .o_arg = true },
-	{ .o_name = "file", .o_short = 'F', .o_val = OPT_FILE, .o_arg = true },
-	{ .o_name = "subscribe", .o_val = OPT_SUBSCRIBE, .o_arg = true },
-	{ .o_name = "format", .o_val = OPT_FORMAT, .o_arg = true },
-	{ .o_name = "ascii", .o_short = 'A', .o_val = OPT_ASCII },
-	{ .o_name = "quoted", .o_short = 'Q', .o_val = OPT_QUOTED },
-	{ .o_name = "raw", .o_val = OPT_RAW },
-	{ .o_name = "hex", .o_val = OPT_HEX },
-	{ .o_name = "compat", .o_val = OPT_COMPAT },
-	{ .o_name = "async", .o_val = OPT_ASYNC },
-	{ .o_name = "msgpack", .o_val = OPT_MSGPACK },
+static nng_arg_spec opts[] = {
+	{ .a_name = "help", .a_short = 'h', .a_val = OPT_HELP },
+	{ .a_name = "verbose", .a_short = 'v', .a_val = OPT_VERBOSE },
+	{ .a_name = "silent", .a_short = 'q', .a_val = OPT_SILENT },
+	{ .a_name = "req0", .a_val = OPT_REQ0 },
+	{ .a_name = "rep0", .a_val = OPT_REP0 },
+	{ .a_name = "push0", .a_val = OPT_PUSH0 },
+	{ .a_name = "pull0", .a_val = OPT_PULL0 },
+	{ .a_name = "pub0", .a_val = OPT_PUB0 },
+	{ .a_name = "sub", .a_val = OPT_SUB0 }, // explicit for alias
+	{ .a_name = "sub0", .a_val = OPT_SUB0 },
+	{ .a_name = "surveyor0", .a_val = OPT_SURVEY0 },
+	{ .a_name = "respondent0", .a_val = OPT_RESPOND0 },
+	{ .a_name = "pair", .a_val = OPT_PAIR },
+	{ .a_name = "pair0", .a_val = OPT_PAIR0 },
+	{ .a_name = "pair1", .a_val = OPT_PAIR1 },
+	{ .a_name = "bus0", .a_val = OPT_BUS0 },
+	{ .a_name = "dial", .a_val = OPT_DIAL, .a_arg = true },
+	{ .a_name = "listen", .a_val = OPT_LISTEN, .a_arg = true },
+	{ .a_name = "data", .a_short = 'D', .a_val = OPT_DATA, .a_arg = true },
+	{ .a_name = "file", .a_short = 'F', .a_val = OPT_FILE, .a_arg = true },
+	{ .a_name = "subscribe", .a_val = OPT_SUBSCRIBE, .a_arg = true },
+	{ .a_name = "format", .a_val = OPT_FORMAT, .a_arg = true },
+	{ .a_name = "ascii", .a_short = 'A', .a_val = OPT_ASCII },
+	{ .a_name = "quoted", .a_short = 'Q', .a_val = OPT_QUOTED },
+	{ .a_name = "raw", .a_val = OPT_RAW },
+	{ .a_name = "hex", .a_val = OPT_HEX },
+	{ .a_name = "compat", .a_val = OPT_COMPAT },
+	{ .a_name = "async", .a_val = OPT_ASYNC },
+	{ .a_name = "msgpack", .a_val = OPT_MSGPACK },
 
 	{
-	    .o_name  = "recv-maxsz",
-	    .o_short = 'Z',
-	    .o_val   = OPT_RECVMAXSZ,
-	    .o_arg   = true,
+	    .a_name  = "recv-maxsz",
+	    .a_short = 'Z',
+	    .a_val   = OPT_RECVMAXSZ,
+	    .a_arg   = true,
 	},
 	{
-	    .o_name  = "count",
-	    .o_short = 'C',
-	    .o_val   = OPT_COUNT,
-	    .o_arg   = true,
+	    .a_name  = "count",
+	    .a_short = 'C',
+	    .a_val   = OPT_COUNT,
+	    .a_arg   = true,
 	},
 	{
-	    .o_name  = "delay",
-	    .o_short = 'd',
-	    .o_val   = OPT_DELAY,
-	    .o_arg   = true,
+	    .a_name  = "delay",
+	    .a_short = 'd',
+	    .a_val   = OPT_DELAY,
+	    .a_arg   = true,
 	},
 	{
-	    .o_name  = "interval",
-	    .o_short = 'i',
-	    .o_val   = OPT_INTERVAL,
-	    .o_arg   = true,
+	    .a_name  = "interval",
+	    .a_short = 'i',
+	    .a_val   = OPT_INTERVAL,
+	    .a_arg   = true,
 	},
-	{ .o_name = "recv-timeout", .o_val = OPT_RCV_TIMEO, .o_arg = true },
-	{ .o_name = "send-timeout", .o_val = OPT_SND_TIMEO, .o_arg = true },
-	{ .o_name = "socket-name", .o_val = OPT_SOCK_NAME, .o_arg = true },
+	{ .a_name = "recv-timeout", .a_val = OPT_RCV_TIMEO, .a_arg = true },
+	{ .a_name = "send-timeout", .a_val = OPT_SND_TIMEO, .a_arg = true },
+	{ .a_name = "socket-name", .a_val = OPT_SOCK_NAME, .a_arg = true },
 
 	// Legacy compatibility with nanocat.
-	{ .o_name = "bind", .o_val = OPT_LISTEN, .o_arg = true },
-	{ .o_name = "connect", .o_val = OPT_DIAL, .o_arg = true },
+	{ .a_name = "bind", .a_val = OPT_LISTEN, .a_arg = true },
+	{ .a_name = "connect", .a_val = OPT_DIAL, .a_arg = true },
 	{
-	    .o_name  = "bind-ipc",
-	    .o_short = 'X',
-	    .o_val   = OPT_LISTEN_IPC,
-	    .o_arg   = true,
+	    .a_name  = "bind-ipc",
+	    .a_short = 'X',
+	    .a_val   = OPT_LISTEN_IPC,
+	    .a_arg   = true,
 	},
 	{
-	    .o_name  = "connect-ipc",
-	    .o_short = 'x',
-	    .o_val   = OPT_DIAL_IPC,
-	    .o_arg   = true,
+	    .a_name  = "connect-ipc",
+	    .a_short = 'x',
+	    .a_val   = OPT_DIAL_IPC,
+	    .a_arg   = true,
 	},
 	{
-	    .o_name  = "bind-local",
-	    .o_short = 'L',
-	    .o_val   = OPT_LISTEN_LOCAL,
-	    .o_arg   = true,
+	    .a_name  = "bind-local",
+	    .a_short = 'L',
+	    .a_val   = OPT_LISTEN_LOCAL,
+	    .a_arg   = true,
 	},
 	{
-	    .o_name  = "connect-local",
-	    .o_short = 'l',
-	    .o_val   = OPT_DIAL_LOCAL,
-	    .o_arg   = true,
+	    .a_name  = "connect-local",
+	    .a_short = 'l',
+	    .a_val   = OPT_DIAL_LOCAL,
+	    .a_arg   = true,
 	},
-	{ .o_name = "insecure", .o_short = 'k', .o_val = OPT_INSECURE },
-	{ .o_name = "cacert", .o_val = OPT_CACERT, .o_arg = true },
-	{ .o_name = "key", .o_val = OPT_KEYFILE, .o_arg = true },
+	{ .a_name = "insecure", .a_short = 'k', .a_val = OPT_INSECURE },
+	{ .a_name = "cacert", .a_val = OPT_CACERT, .a_arg = true },
+	{ .a_name = "key", .a_val = OPT_KEYFILE, .a_arg = true },
+	{ .a_name = "pass", .a_val = OPT_PASS, .a_arg = true },
+	{ .a_name = "psk", .a_val = OPT_PSK, .a_arg = true },
 	{
-	    .o_name  = "cert",
-	    .o_short = 'E',
-	    .o_val   = OPT_CERTFILE,
-	    .o_arg   = true,
+	    .a_name = "psk-identity",
+	    .a_val  = OPT_PSK_IDENTITY,
+	    .a_arg  = true,
 	},
 	{
-	    .o_name = "zt-home",
-	    .o_val  = OPT_ZTHOME,
-	    .o_arg  = true,
+	    .a_name  = "cert",
+	    .a_short = 'E',
+	    .a_val   = OPT_CERTFILE,
+	    .a_arg   = true,
 	},
-	{ .o_name = "version", .o_short = 'V', .o_val = OPT_VERSION },
+	{ .a_name = "version", .a_short = 'V', .a_val = OPT_VERSION },
 
 	// Sentinel.
-	{ .o_name = NULL, .o_val = 0 },
+	{ .a_name = NULL, .a_val = 0 },
 };
 
 static void
@@ -270,7 +264,9 @@ help(void)
 	printf("  --cacert <file>\n");
 	printf("  --cert <file>          (or alias -E <file>)\n");
 	printf("  --key <file>\n");
-	printf("  --zt-home <path>\n");
+	printf("  --pass <passphrase>    decrypt TLS private key\n");
+	printf("  --psk <hex-key>        configure TLS pre-shared key\n");
+	printf("  --psk-identity <name>  configure TLS PSK identity\n");
 	printf("\n<src> may be one of:\n");
 	printf("  --file <file>          (or alias -F <file>). "
 	       "Use - for standard input.\n");
@@ -362,6 +358,43 @@ loadfile(const char *path, void **datap, size_t *lenp)
 	*lenp             = total_read;
 }
 
+static int
+hexval(char c)
+{
+	if ((c >= '0') && (c <= '9')) {
+		return (c - '0');
+	}
+	if ((c >= 'a') && (c <= 'f')) {
+		return (c - 'a' + 10);
+	}
+	if ((c >= 'A') && (c <= 'F')) {
+		return (c - 'A' + 10);
+	}
+	return (-1);
+}
+
+static void
+parsepsk(const char *arg)
+{
+	size_t len = strlen(arg);
+
+	if ((len == 0) || ((len & 1) != 0)) {
+		fatal("PSK must be a non-empty hexadecimal string.");
+	}
+	psklen = len / 2;
+	if ((psk = malloc(psklen)) == NULL) {
+		fatal("Out of memory.");
+	}
+	for (size_t i = 0; i < psklen; i++) {
+		int hi = hexval(arg[i * 2]);
+		int lo = hexval(arg[(i * 2) + 1]);
+		if ((hi < 0) || (lo < 0)) {
+			fatal("PSK must be a non-empty hexadecimal string.");
+		}
+		psk[i] = (uint8_t) ((hi << 4) | lo);
+	}
+}
+
 static void
 configtls(nng_tls_config *tls)
 {
@@ -371,10 +404,14 @@ configtls(nng_tls_config *tls)
 	}
 	if ((rv == 0) && (certfile != NULL)) {
 		keyfile = keyfile ? keyfile : certfile;
-		rv = nng_tls_config_own_cert(tls, certfile, keyfile, NULL);
+		rv      = nng_tls_config_own_cert(
+		    tls, certfile, keyfile, passphrase);
 	}
 	if ((rv == 0) && (cacert != NULL)) {
 		rv = nng_tls_config_ca_chain(tls, cacert, NULL);
+	}
+	if ((rv == 0) && (psk != NULL)) {
+		rv = nng_tls_config_psk(tls, pskidentity, psk, psklen);
 	}
 	if (rv != 0) {
 		fatal("Unable to configure TLS: %s", nng_strerror(rv));
@@ -723,7 +760,10 @@ main(int ac, char **av)
 	addrend  = &addrs;
 	topicend = &topics;
 
-	while ((rv = nng_opts_parse(ac, av, opts, &val, &arg, &idx)) == 0) {
+	nng_init(NULL);
+	atexit(nng_fini);
+
+	while ((rv = nng_args_parse(ac, av, opts, &val, &arg, &idx)) == 0) {
 		switch (val) {
 		case OPT_HELP:
 			help();
@@ -861,6 +901,27 @@ main(int ac, char **av)
 			}
 			loadfile(arg, &keyfile, &keylen);
 			break;
+		case OPT_PASS:
+			if (passphrase != NULL) {
+				fatal("Passphrase (--pass) may be specified "
+				      "only once.");
+			}
+			passphrase = arg;
+			break;
+		case OPT_PSK:
+			if (psk != NULL) {
+				fatal(
+				    "PSK (--psk) may be specified only once.");
+			}
+			parsepsk(arg);
+			break;
+		case OPT_PSK_IDENTITY:
+			if (pskidentity != NULL) {
+				fatal("PSK identity (--psk-identity) may be "
+				      "specified only once.");
+			}
+			pskidentity = arg;
+			break;
 		case OPT_CERTFILE:
 			if (certfile != NULL) {
 				fatal("Cert (--cert) may be specified "
@@ -868,9 +929,6 @@ main(int ac, char **av)
 				      "once.");
 			}
 			loadfile(arg, &certfile, &certlen);
-			break;
-		case OPT_ZTHOME:
-			zthome = arg;
 			break;
 		case OPT_INSECURE:
 			insecure = 1;
@@ -881,13 +939,13 @@ main(int ac, char **av)
 		}
 	}
 	switch (rv) {
-	case NNG_EINVAL:
+	case NNG_ARG_INVAL:
 		fatal("Option %s is invalid.", av[idx]);
 		break;
-	case NNG_EAMBIGUOUS:
+	case NNG_ARG_AMBIG:
 		fatal("Option %s is ambiguous (specify in full).", av[idx]);
 		break;
-	case NNG_ENOARG:
+	case NNG_ARG_MISSING:
 		fatal("Option %s requires argument.", av[idx]);
 		break;
 	default:
@@ -896,6 +954,10 @@ main(int ac, char **av)
 
 	if (addrs == NULL) {
 		fatal("No address specified.");
+	}
+	if ((psk == NULL) != (pskidentity == NULL)) {
+		fatal("Options --psk and --psk-identity must be specified "
+		      "together.");
 	}
 
 	if (compat) {
@@ -1065,8 +1127,7 @@ main(int ac, char **av)
 	}
 
 	for (struct topic *t = topics; t != NULL; t = t->next) {
-		rv = nng_socket_set(
-		    sock, NNG_OPT_SUB_SUBSCRIBE, t->val, strlen(t->val));
+		rv = nng_sub0_socket_subscribe(sock, t->val, strlen(t->val));
 		if (rv != 0) {
 			fatal("Unable to subscribe to topic %s: %s", t->val,
 			    nng_strerror(rv));
@@ -1104,31 +1165,21 @@ main(int ac, char **av)
 				fatal("Unable to create dialer for %s: %s",
 				    a->val, nng_strerror(rv));
 			}
-			rv = nng_dialer_get_ptr(
-			    d, NNG_OPT_TLS_CONFIG, (void **) &tls);
+			rv = nng_dialer_get_tls(d, &tls);
 			if (rv == 0) {
 				configtls(tls);
 			} else if (rv != NNG_ENOTSUP) {
 				fatal("Unable to get TLS config: %s",
 				    nng_strerror(rv));
 			}
-			if (zthome != NULL) {
-				rv = nng_dialer_set(d, NNG_OPT_ZT_HOME, zthome,
-				    strlen(zthome) + 1);
-				if ((rv != 0) && (rv != NNG_ENOTSUP)) {
-					fatal("Unable to set ZT home: %s",
-					    nng_strerror(rv));
-				}
-			}
 			rv  = nng_dialer_start(d, async);
 			act = "dial";
 			if ((rv == 0) && (verbose == OPT_VERBOSE)) {
-				char   ustr[256];
-				size_t sz;
-				sz = sizeof(ustr);
-				if (nng_dialer_get(
-				        d, NNG_OPT_URL, ustr, &sz) == 0) {
-					printf("Connected to: %s\n", ustr);
+				char           us[NNG_MAXADDRSTRLEN];
+				const nng_url *url;
+				if (nng_dialer_get_url(d, &url) == 0) {
+					nng_url_sprintf(us, sizeof(us), url);
+					printf("Connected to: %s\n", us);
 				}
 			}
 			break;
@@ -1140,31 +1191,21 @@ main(int ac, char **av)
 				fatal("Unable to create listener for %s: %s",
 				    a->val, nng_strerror(rv));
 			}
-			rv = nng_listener_get_ptr(
-			    l, NNG_OPT_TLS_CONFIG, (void **) &tls);
+			rv = nng_listener_get_tls(l, &tls);
 			if (rv == 0) {
 				configtls(tls);
 			} else if (rv != NNG_ENOTSUP) {
 				fatal("Unable to get TLS config: %s",
 				    nng_strerror(rv));
 			}
-			if (zthome != NULL) {
-				rv = nng_listener_set(l, NNG_OPT_ZT_HOME,
-				    zthome, strlen(zthome) + 1);
-				if ((rv != 0) && (rv != NNG_ENOTSUP)) {
-					fatal("Unable to set ZT home: %s",
-					    nng_strerror(rv));
-				}
-			}
 			rv  = nng_listener_start(l, async);
 			act = "listen";
 			if ((rv == 0) && (verbose == OPT_VERBOSE)) {
-				char   ustr[256];
-				size_t sz;
-				sz = sizeof(ustr);
-				if (nng_listener_get(
-				        l, NNG_OPT_URL, ustr, &sz) == 0) {
-					printf("Listening at: %s\n", ustr);
+				const nng_url *url;
+				char           us[NNG_MAXADDRSTRLEN];
+				if (nng_listener_get_url(l, &url) == 0) {
+					nng_url_sprintf(us, sizeof(us), url);
+					printf("Listening at: %s\n", us);
 				}
 			}
 			break;

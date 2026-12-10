@@ -1,5 +1,5 @@
 //
-// Copyright 2021 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -8,26 +8,29 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <nuts.h>
+#include "../../../testing/nuts.h"
+
+#define SURVEYOR0_SELF 0x62
+#define SURVEYOR0_PEER 0x63
+#define SURVEYOR0_SELF_NAME "surveyor"
+#define SURVEYOR0_PEER_NAME "respondent"
 
 static void
 test_surv_identity(void)
 {
-	nng_socket s;
-	int        p;
-	char      *n;
+	nng_socket  s;
+	uint16_t    p;
+	const char *n;
 
 	NUTS_PASS(nng_surveyor0_open(&s));
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PROTO, &p));
-	NUTS_TRUE(p == NNG_SURVEYOR0_SELF);
-	NUTS_PASS(nng_socket_get_int(s, NNG_OPT_PEER, &p));
-	NUTS_TRUE(p == NNG_SURVEYOR0_PEER); // 49
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PROTONAME, &n));
-	NUTS_MATCH(n, NNG_SURVEYOR0_SELF_NAME);
-	nng_strfree(n);
-	NUTS_PASS(nng_socket_get_string(s, NNG_OPT_PEERNAME, &n));
-	NUTS_MATCH(n, NNG_SURVEYOR0_PEER_NAME);
-	nng_strfree(n);
+	NUTS_PASS(nng_socket_proto_id(s, &p));
+	NUTS_TRUE(p == SURVEYOR0_SELF);
+	NUTS_PASS(nng_socket_peer_id(s, &p));
+	NUTS_TRUE(p == SURVEYOR0_PEER); // 49
+	NUTS_PASS(nng_socket_proto_name(s, &n));
+	NUTS_MATCH(n, SURVEYOR0_SELF_NAME);
+	NUTS_PASS(nng_socket_peer_name(s, &n));
+	NUTS_MATCH(n, SURVEYOR0_PEER_NAME);
 	NUTS_CLOSE(s);
 }
 
@@ -37,7 +40,6 @@ test_surv_ttl_option(void)
 	nng_socket  surv;
 	int         v;
 	bool        b;
-	size_t      sz;
 	const char *opt = NNG_OPT_MAXTTL;
 
 	NUTS_PASS(nng_surveyor0_open(&surv));
@@ -52,15 +54,6 @@ test_surv_ttl_option(void)
 	NUTS_PASS(nng_socket_set_int(surv, opt, 3));
 	NUTS_PASS(nng_socket_get_int(surv, opt, &v));
 	NUTS_TRUE(v == 3);
-	v  = 0;
-	sz = sizeof(v);
-	NUTS_PASS(nng_socket_get(surv, opt, &v, &sz));
-	NUTS_TRUE(v == 3);
-	NUTS_TRUE(sz == sizeof(v));
-
-	NUTS_FAIL(nng_socket_set(surv, opt, "", 1), NNG_EINVAL);
-	sz = 1;
-	NUTS_FAIL(nng_socket_get(surv, opt, &v, &sz), NNG_EINVAL);
 	NUTS_FAIL(nng_socket_set_bool(surv, opt, true), NNG_EBADTYPE);
 	NUTS_FAIL(nng_socket_get_bool(surv, opt, &b), NNG_EBADTYPE);
 
@@ -73,14 +66,11 @@ test_surv_survey_time_option(void)
 	nng_socket   surv;
 	nng_duration d;
 	bool         b;
-	size_t       sz  = sizeof(b);
 	const char  *opt = NNG_OPT_SURVEYOR_SURVEYTIME;
 
 	NUTS_PASS(nng_surveyor0_open(&surv));
 
 	NUTS_PASS(nng_socket_set_ms(surv, opt, 10));
-	NUTS_FAIL(nng_socket_set(surv, opt, "", 1), NNG_EINVAL);
-	NUTS_FAIL(nng_socket_get(surv, opt, &b, &sz), NNG_EINVAL);
 	NUTS_FAIL(nng_socket_set_bool(surv, opt, true), NNG_EBADTYPE);
 	NUTS_FAIL(nng_socket_get_bool(surv, opt, &b), NNG_EBADTYPE);
 
@@ -132,6 +122,8 @@ test_surv_recv_garbage(void)
 	NUTS_PASS(nng_sendmsg(resp, m, 0));
 	NUTS_FAIL(nng_recvmsg(surv, &m, 0), NNG_ETIMEDOUT);
 
+	NUTS_STAT(surv, "rx_malformed", NNG_UNIT_MESSAGES, 1);
+
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
 }
@@ -158,6 +150,15 @@ test_surv_resp_exchange(void)
 	NUTS_RECV(resp, "ping");
 	NUTS_SEND(resp, "pong");
 	NUTS_RECV(surv, "pong");
+
+	NUTS_STAT(surv, "tx_msgs", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(surv, "tx_bytes", NNG_UNIT_BYTES, 5);
+	NUTS_STAT(surv, "rx_msgs", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(surv, "rx_bytes", NNG_UNIT_BYTES, 5);
+	NUTS_STAT(resp, "tx_msgs", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(resp, "tx_bytes", NNG_UNIT_BYTES, 5);
+	NUTS_STAT(resp, "rx_msgs", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(resp, "rx_bytes", NNG_UNIT_BYTES, 5);
 
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
@@ -237,11 +238,11 @@ test_surv_cancel_abort_recv(void)
 	// Send survey #1 (abc).
 	NUTS_SEND(surv, "abc");
 
-	// Wait for it to get ot the other side.
+	// Wait for it to get to the other side.
 	NUTS_SLEEP(100);
 
 	nng_aio_set_timeout(aio, 5 * SECOND);
-	nng_recv_aio(surv, aio);
+	nng_socket_recv(surv, aio);
 
 	// Give time for this recv to post properly.
 	NUTS_SLEEP(100);
@@ -313,7 +314,7 @@ test_surv_poll_writeable(void)
 
 	NUTS_PASS(nng_surveyor0_open(&surv));
 	NUTS_PASS(nng_respondent0_open(&resp));
-	NUTS_PASS(nng_socket_get_int(surv, NNG_OPT_SENDFD, &fd));
+	NUTS_PASS(nng_socket_get_send_poll_fd(surv, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// Survey is broadcast, so we can always write.
@@ -338,7 +339,7 @@ test_surv_poll_readable(void)
 
 	NUTS_PASS(nng_surveyor0_open(&surv));
 	NUTS_PASS(nng_respondent0_open(&resp));
-	NUTS_PASS(nng_socket_get_int(surv, NNG_OPT_RECVFD, &fd));
+	NUTS_PASS(nng_socket_get_recv_poll_fd(surv, &fd));
 	NUTS_TRUE(fd >= 0);
 
 	// Not readable if not connected!
@@ -369,21 +370,6 @@ test_surv_poll_readable(void)
 
 	NUTS_CLOSE(surv);
 	NUTS_CLOSE(resp);
-}
-
-static void
-test_surv_ctx_no_poll(void)
-{
-	int        fd;
-	nng_socket surv;
-	nng_ctx    ctx;
-
-	NUTS_PASS(nng_surveyor0_open(&surv));
-	NUTS_PASS(nng_ctx_open(&ctx, surv));
-	NUTS_FAIL(nng_ctx_get_int(ctx, NNG_OPT_SENDFD, &fd), NNG_ENOTSUP);
-	NUTS_FAIL(nng_ctx_get_int(ctx, NNG_OPT_RECVFD, &fd), NNG_ENOTSUP);
-	NUTS_PASS(nng_ctx_close(ctx));
-	NUTS_CLOSE(surv);
 }
 
 static void
@@ -531,8 +517,9 @@ test_surv_ctx_recv_close_socket(void)
 	NUTS_PASS(nng_aio_result(aio));
 
 	nng_ctx_recv(ctx, aio);
-	nng_close(surv);
+	nng_socket_close(surv);
 
+	nng_aio_wait(aio);
 	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
 	nng_aio_free(aio);
 	NUTS_CLOSE(resp);
@@ -587,7 +574,7 @@ test_surv_context_multi(void)
 	for (int i = 0; i < cnt; i++) {
 		nng_ctx_recv(c[i], aio);
 		nng_aio_wait(aio);
-		NUTS_TRUE(nng_aio_result(aio) != 0);
+		NUTS_TRUE(nng_aio_result(aio) != NNG_OK);
 	}
 	for (int i = 0; i < cnt; i++) {
 		nng_ctx_close(c[i]);
@@ -600,10 +587,10 @@ test_surv_context_multi(void)
 static void
 test_surv_validate_peer(void)
 {
-	nng_socket s1, s2;
-	nng_stat  *stats;
-	nng_stat  *reject;
-	char      *addr;
+	nng_socket      s1, s2;
+	nng_stat       *stats;
+	const nng_stat *reject;
+	char           *addr;
 
 	NUTS_ADDR(addr, "inproc");
 	NUTS_PASS(nng_surveyor0_open(&s1));
@@ -622,12 +609,93 @@ test_surv_validate_peer(void)
 	NUTS_TRUE(nng_stat_type(reject) == NNG_STAT_COUNTER);
 	NUTS_TRUE(nng_stat_value(reject) > 0);
 
-	NUTS_PASS(nng_close(s1));
-	NUTS_PASS(nng_close(s2));
+	NUTS_CLOSE(s1);
+	NUTS_CLOSE(s2);
 	nng_stats_free(stats);
 }
 
+static void
+test_survey_stats(void)
+{
+#ifdef NNG_ENABLE_STATS
+	nng_socket surv, resp;
+	nng_ctx    ctx;
+	nng_aio   *aio;
+	nng_msg   *msg, *reply, *dup;
+
+	NUTS_PASS(nng_surveyor0_open(&surv));
+	NUTS_PASS(nng_respondent0_open_raw(&resp));
+	NUTS_PASS(nng_socket_set_ms(surv, NNG_OPT_SURVEYOR_SURVEYTIME, 60000));
+	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nng_socket_set_ms(resp, NNG_OPT_SENDTIMEO, 1000));
+	NUTS_SEND(surv, "no peers");
+	NUTS_STAT(surv, "tx_nopipe", NNG_UNIT_MESSAGES, 1);
+	NUTS_PASS(nng_ctx_open(&ctx, surv));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 1000);
+	NUTS_MARRY(surv, resp);
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_ctx_send(ctx, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_PASS(nng_recvmsg(resp, &reply, 0));
+	for (int i = 0; i < 129; i++) {
+		NUTS_PASS(nng_msg_dup(&dup, reply));
+		NUTS_PASS(nng_sendmsg(resp, dup, 0));
+		NUTS_STAT(surv, "rx_msgs", NNG_UNIT_MESSAGES, i + 1);
+	}
+	NUTS_STAT(surv, "rx_discard", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(surv, "rx_nomatch", NNG_UNIT_MESSAGES, 0);
+
+	// Replacing the survey invalidates the old ID and its queued replies.
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_aio_set_msg(aio, msg);
+	nng_ctx_send(ctx, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_PASS(nng_sendmsg(resp, reply, 0));
+	NUTS_STAT(surv, "rx_nomatch", NNG_UNIT_MESSAGES, 1);
+	NUTS_PASS(nng_recvmsg(resp, &reply, 0));
+	NUTS_PASS(nng_sendmsg(resp, reply, 0));
+	nng_ctx_recv(ctx, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	nng_msg_free(nng_aio_get_msg(aio));
+	nng_aio_set_msg(aio, NULL);
+	NUTS_STAT(surv, "rx_discard", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(surv, "rx_malformed", NNG_UNIT_MESSAGES, 0);
+	NUTS_STAT(surv, "tx_nopipe", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(surv, "tx_drop", NNG_UNIT_MESSAGES, 0);
+	NUTS_PASS(nng_ctx_close(ctx));
+	nng_aio_free(aio);
+	NUTS_CLOSE(surv);
+	NUTS_CLOSE(resp);
+#else
+	NUTS_SKIP("Statistics disabled");
+#endif
+}
+
+static void
+test_survey_send_drop_stats(void)
+{
+	nng_socket surv, resp;
+	NUTS_PASS(nng_surveyor0_open(&surv));
+	NUTS_PASS(nng_respondent0_open(&resp));
+	NUTS_MARRY(surv, resp);
+	for (int i = 0; i < 100; i++) {
+		NUTS_SEND(surv, "survey");
+	}
+	NUTS_STAT_GE(surv, "tx_drop", NNG_UNIT_MESSAGES, 1);
+	NUTS_STAT(surv, "tx_nopipe", NNG_UNIT_MESSAGES, 0);
+	NUTS_STAT(surv, "tx_msgs", NNG_UNIT_MESSAGES, 100);
+	NUTS_CLOSE(surv);
+	NUTS_CLOSE(resp);
+}
+
 TEST_LIST = {
+	{ "survey send drop stats", test_survey_send_drop_stats },
+	{ "survey stats", test_survey_stats },
 	{ "survey identity", test_surv_identity },
 	{ "survey ttl option", test_surv_ttl_option },
 	{ "survey survey time option", test_surv_survey_time_option },
@@ -639,7 +707,6 @@ TEST_LIST = {
 	{ "survey cancel post recv", test_surv_cancel_post_recv },
 	{ "survey poll writable", test_surv_poll_writeable },
 	{ "survey poll readable", test_surv_poll_readable },
-	{ "survey context does not poll", test_surv_ctx_no_poll },
 	{ "survey context recv close socket",
 	    test_surv_ctx_recv_close_socket },
 	{ "survey context recv nonblock", test_surv_ctx_recv_nonblock },
