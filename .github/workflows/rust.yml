@@ -17,4 +17,4 @@ jobs:
     with:
       runs-on: ${{ matrix.os }}
       cargo-no-features: true
-      cargo-features: "http,websocket,stats"
+      cargo-features: "http,websocket,stats,tls"

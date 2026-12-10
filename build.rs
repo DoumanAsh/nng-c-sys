@@ -190,7 +190,7 @@ fn extract_lib_info(target: &str, lib: &path::Path) -> bool {
     };
 
     if let (Some(lib_kind), Some(lib_dir)) = (lib_kind, lib.parent()) {
-        if !target.contains("windows-msvc") {
+        if !target.contains("windows-gnu") {
             if let Some(trimmed) = lib_name.strip_prefix("lib") {
                 lib_name = trimmed;
             }
