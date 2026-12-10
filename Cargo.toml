@@ -10,10 +10,6 @@ license = "BSL-1.0"
 repository = "https://github.com/DoumanAsh/nng-c-sys"
 documentation = "https://docs.rs/crate/nng-c-sys"
 
-[build-dependencies.pkg-config]
-version = "0.3"
-optional = true
-
 [build-dependencies.bindgen]
 version = "0.73"
 optional = true
